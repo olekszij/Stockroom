@@ -330,3 +330,38 @@ assert.equal(traceReload.run('inventoryGroups(warehouseState,uiState).filter(r=>
 traceReload.run('uiState.inventoryQuery="cam-002"');
 assert.equal(traceReload.run('inventoryGroups(warehouseState,uiState)[0].location'),"L-01-02");
 console.log("UOM conversion, partial receipt, batch and serial tracking OK");
+
+const sales=load("FR02");
+sales.run(`
+const wh=warehouseState;
+const later=createCompanyOrder(wh,{supplier:"Maison Test","units-1":5});
+receive(wh,later.id,0,5,{batch:"T-02",expDate:"2027-10-15"});
+const incoming=wh.works[0];
+incoming.lines.forEach(l=>executeWorkLine(wh,incoming.id,l.lineNum));
+uiState.erpModule="salesOrders";renderApp();
+`);
+assert.match(sales.elements.app.innerHTML,/id="new-sale"/);
+sales.listeners.submit({preventDefault(){},target:{id:"new-sale",values:{customer:"Client Lyon","units-1":"7","units-2":"3"}}});
+sales.run('const so=wh.salesOrders[0]');
+const pre=sales.run('JSON.stringify(wh)');
+assert(sales.run('releaseOrder(wh,so.id).error'));
+assert.equal(sales.run('JSON.stringify(wh)'),pre);
+assert(sales.run('updateERPQuantities(wh,uiState,[7,1])'));
+assert(!sales.run('releaseOrder(wh,so.id).error'));
+assert.equal(sales.run('wh.waves[0].status'),"Executed");
+assert.equal(sales.run('wh.waves[0].workIds[0]'),sales.run('wh.works[0].id'));
+assert.equal(sales.run('wh.tasks.filter(t=>t.ref===so.id&&t.sku==="TEA").map(t=>t.batch+"="+t.qty).join(",")'),"T-02=5,T-01=2");
+assert(sales.run('ship(wh,so.id).error'));
+assert(sales.run('releaseOrder(wh,so.id).error'));
+sales.run('const outbound=wh.works[0]; const sent=outbound.lines.find(l=>l.sku==="CAM").serial');
+assert(sales.run('sent && outbound.lines.every(l=>!executeWorkLine(wh,outbound.id,l.lineNum).error)'));
+sales.run('renderApp()');
+assert.match(sales.elements.app.innerHTML,/Confirm shipment/);
+assert(!sales.run('ship(wh,so.id).error'));
+assert(sales.run('ship(wh,so.id).error'));
+assert(sales.run('wh.shipments[0].status==="Shipped" && wh.loads[0].status==="Shipped"'));
+assert.equal(sales.run('wh.stock.filter(r=>r.sku==="TEA").reduce((n,r)=>n+r.qty,0)'),10);
+assert(!sales.run('wh.stock.some(r=>r.serial===sent)'));
+sales.run('saveState()');
+assert(load("FR02").run('warehouseState.tasks.some(t=>t.type==="pick" && t.serial && t.done)'));
+console.log("FR02 sale, shortage rollback, wave, FEFO, serial and shipment OK");

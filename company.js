@@ -241,3 +241,65 @@ function receiptFields(item,remaining) {
   if (item.tracking==="serial") return `<label>Serial number<input name="serial" ${identifier}></label>`;
   return unit;
 }
+
+function createCompanySale(state,values) {
+  const customer=String(values.customer||"").trim();
+  if (state.entity!=="FR02" || !state.warehouse || !/^[\p{L}\p{M}\d .’'()-]{2,60}$/u.test(customer)) return null;
+  const lines=[];
+  for (const [i,item] of state.items.entries()) {
+    const qty=Number(values["units-"+i]||0);
+    if (!Number.isSafeInteger(qty) || qty<0 || qty>1000000) return null;
+    if (qty) lines.push({sku:item.sku,qty});
+  }
+  if (!lines.length) return null;
+  let number=3101;
+  while (state.salesOrders.some(s=>s.id==="SO-"+number)) number++;
+  const warehouse=state.warehouse;
+  const order={id:"SO-"+number,warehouse,customer,lines,status:"open",shortages:{}};
+  const shipment={id:"SHP-"+number,warehouse,customer,orderId:order.id,loadId:"LOAD-"+number,waveId:null,status:"Open"};
+  state.salesOrders.push(order);
+  state.shipments.push(shipment);
+  state.loads.push({id:shipment.loadId,warehouse,carrier:"Standard",status:"Open",shipmentIds:[shipment.id]});
+  addLog(state,order.id+" · "+customer);
+  return order;
+}
+
+function outboundAvailability(state,warehouse,sku) {
+  const storage=new Set(state.locations.filter(l=>l.warehouse===warehouse&&!l.isDock).map(l=>l.code));
+  return state.stock.filter(r=>r.sku===sku && r.warehouse===warehouse && storage.has(r.location) && r.status==="Disponible")
+    .reduce((n,r)=>n+Math.max(0,r.qty-(r.reservedQty||0)),0);
+}
+
+function outboundShortage(state,orders) {
+  const demand=new Map();
+  for (const order of orders) for (const line of order.lines) demand.set(line.sku,(demand.get(line.sku)||0)+line.qty);
+  const missing=[];
+  for (const [sku,qty] of demand) {
+    const shortage=qty-outboundAvailability(state,orders[0].warehouse,sku);
+    if (shortage>0) missing.push(sku+" × "+shortage);
+  }
+  return missing.length ? "Insufficient stock · "+missing.join(", ") : null;
+}
+
+function renderSalesForm(state,ui) {
+  const h=warehouseHTML;
+  return `<details class="layout-lab"><summary>+ Sales order</summary>
+    <div class="layout-forms"><form id="new-sale">
+    <label>Customer<input name="customer" required minlength="2" maxlength="60" placeholder="Client Lyon"></label>
+    ${state.items.map((item,i)=>`<label>${h(item.sku)} · ${h(item.unit)} · Available: ${outboundAvailability(state,ui.activeWarehouse,item.sku)}
+      <input type="number" min="0" max="1000000" name="units-${i}" placeholder="0"></label>`).join("")}
+    <button>Create sales order</button><span role="alert"></span></form></div></details>`;
+}
+
+function renderSalesTrace(state,order) {
+  const shipment=state.shipments.find(s=>s.orderId===order.id);
+  if (!shipment) return "";
+  const h=warehouseHTML;
+  const wave=state.waves.find(w=>w.id===shipment.waveId);
+  const load=state.loads.find(l=>l.id===shipment.loadId);
+  const tasks=state.tasks.filter(t=>t.type==="pick" && t.ref===order.id);
+  return `<details open><summary>Shipment · ${h(shipment.id)} · ${h(shipment.status)}</summary>
+    <p>Load · ${h(load?.id)} · ${h(load?.status)}<br>Wave · ${h(wave?.id||"—")} ${h(wave?.status)}</p>
+    ${tasks.length?`<div class="erp-lines"><table><thead><tr><th>Item</th><th>Quantity</th><th>From</th><th>LP</th><th>Batch / Serial</th><th>Expiration</th></tr></thead>
+    <tbody>${tasks.map(t=>`<tr><td>${h(t.sku)}</td><td>${t.qty}</td><td>${h(t.from)}</td><td>${h(t.licensePlate)}</td><td>${h(t.serial||t.batch||"—")}</td><td>${h(t.expDate||"—")}</td></tr>`).join("")}</tbody></table></div>`:""}</details>`;
+}

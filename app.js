@@ -844,7 +844,7 @@
     // For each line, allocate from available non-dock stock (status === 'Disponible').
     // Sort: FEFO (First Expired, First Out) then least available quantity first.
     // Create pick tasks to EXPEDITION with hard reservation. If shortage, record shortage per sku.
-    function releaseOrder(state, soId) {
+    function releaseOrder(state, soId, processingWave = false) {
       const so = state.salesOrders.find(s => s.id === soId);
       if (!so) return { state, error: "Commande client introuvable." };
       if (so.status !== "open") return { state, error: "Cette commande a déjà été lancée." };
@@ -852,6 +852,18 @@
       const wh = so.warehouse || "WH-MAIN";
       const dock = state.locations.find(location => location.warehouse === wh && location.type === "EXPED");
       if (!dock) return { error: "Quai d’expédition introuvable." };
+      if (state.entity==="FR02" && !processingWave) {
+        const shipment=state.shipments.find(s=>s.orderId===so.id);
+        if (!shipment || shipment.status!=="Open") return {error:"Shipment unavailable."};
+        if (shipment.waveId) return processWave(state,shipment.waveId);
+        const error=outboundShortage(state,[so]);
+        if (error) return {error};
+        const template=state.waveTemplates.find(w=>w.warehouse===wh);
+        if (!template) return {error:"Missing wave template."};
+        const wave=createNewWave(state,template.id,wh);
+        addShipmentToWave(state,shipment.id,wave.id);
+        return processWave(state,wave.id);
+      }
       so.shortages = {};
       const pickDirective = findLocationDirective(state, "SO", "Pick", wh) || {
         sequence: 10,
@@ -903,6 +915,8 @@
             qty: take,
             licensePlate: cand.row.licensePlate,
             batch: cand.row.batch,
+            serial: cand.row.serial || null,
+            expDate: cand.row.expDate || null,
             from: cand.code,
             to: dock.code,
             ref: so.id,
@@ -928,6 +942,7 @@
           licensePlate: t.licensePlate,
           taskId: t.id,
           batch: t.batch,
+          serial: t.serial,
           directive: t.directive
         }));
         createWorkOrder(state, "SO", so.id, "WT-SO-PICK", linesData, wh);
@@ -949,6 +964,16 @@
       if (!wave) return { error: `Vague ${waveId} introuvable.` };
       if (wave.status === "Executed") return { error: `La vague ${waveId} est déjà exécutée.` };
 
+      if (state.entity==="FR02") {
+        const orders=wave.shipmentIds.map(id=>{
+          const shipment=state.shipments.find(s=>s.id===id && s.waveId===wave.id && s.status==="Open");
+          return state.salesOrders.find(o=>o.id===shipment?.orderId && o.status==="open" && o.warehouse===wave.warehouse);
+        });
+        if (!orders.length || orders.some(o=>!o) || !state.locations.some(l=>l.type==="EXPED" && l.warehouse===wave.warehouse))
+          return {error:"Check shipment, sales order and shipping dock."};
+        const error=outboundShortage(state,orders);
+        if (error) return {error};
+      }
       wave.status = "Processing";
       addLog(state, `Traitement de la vague ${wave.id} en cours (Release to warehouse & Création des travaux)...`);
 
@@ -958,7 +983,7 @@
         if (shp) {
           const so = state.salesOrders.find(s => s.id === shp.orderId);
           if (so && so.status === "open") {
-            const relRes = releaseOrder(state, so.id);
+            const relRes = releaseOrder(state, so.id, true);
             if (!relRes.error) {
               shp.status = "Released";
               const worksForSo = (state.works || []).filter(w => w.ref === so.id && w.orderType === "SO");
@@ -3930,6 +3955,22 @@
         renderApp();
         return;
       }
+      if (event.target.id === "new-sale") {
+        event.preventDefault();
+        const order=createCompanySale(warehouseState,Object.fromEntries(new FormData(event.target)));
+        if (!order) {
+          event.target.querySelector("[role=alert]").textContent="Check customer name and enter at least one positive quantity.";
+          return;
+        }
+        uiState.erpModule="salesOrders";
+        uiState.erpRecord=order.id;
+        uiState.erpEditing=false;
+        clearBanner();
+        saveState();
+        saveAppHistory(true);
+        renderApp();
+        return;
+      }
       if (event.target.id === "new-item" || event.target.id === "new-order") {
         event.preventDefault();
         const form = event.target;
@@ -4447,6 +4488,7 @@
       if (action === "ship-so") {
         const soId = target.getAttribute("data-so-id");
         const res = ship(warehouseState, soId);
+        erpLog(warehouseState,uiState,res.error,"Confirm shipment");
         if (res.error) {
           showBanner("danger", res.error);
         } else {

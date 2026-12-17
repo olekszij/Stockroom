@@ -64,6 +64,7 @@ function renderERP(state, ui) {
        <button data-action="erp-module" data-module="${key}" data-record="${h(r.id)}">${t("Annuler","Отмена")}</button>` :
       `${canEditERP(key,r) ? `<button data-action="erp-edit">${t("Modifier les quantités","Изменить количество")}</button>` : ""}
        ${!work && !po && r.status === "open" ? `<button data-action="release-so" data-so-id="${h(r.id)}">${t("Lancer vers l’entrepôt","Передать на склад")}</button>` : ""}
+       ${key==="salesOrders" && r.status==="picked" ? `<button data-action="ship-so" data-so-id="${h(r.id)}">Confirm shipment</button>`:""}
        ${destination}
        ${missing && !alternatives.length ? `<strong>${t("Aucun emplacement compatible. Vérifiez la capacité et le profil.","Нет подходящей ячейки. Проверьте вместимость и профиль.")}</strong>` : next ? `<button data-action="execute-work-${next.workType.toLowerCase()}" data-work-id="${h(r.id)}" data-line-num="${next.lineNum}">${t("Confirmer","Подтвердить")} ${h(next.workType)} · ${h(next.sku)} × ${next.qty} ${next.to ? "→ "+h(next.to) : ""}</button>` : ""}`;
     const receipt = po && !editing && r.lines.some(l => l.received < l.ordered);
@@ -93,6 +94,7 @@ function renderERP(state, ui) {
       <details open><summary>${t("Lignes","Строки")} · ${r.lines.length}</summary>
         <div class="erp-lines"><table><thead><tr>${columns.map(c => `<th>${titles[c]}</th>`).join("")}
         ${receipt ? "<th>Receive</th>" : ""}</tr></thead><tbody>${r.lines.map(line).join("")}</tbody></table></div></details>
+      ${key==="salesOrders" ? renderSalesTrace(state,r) : ""}
       ${receipts.length?`<details open><summary>Product receipts · ${receipts.length}</summary>
         <div class="erp-lines"><table><thead><tr><th>Item</th><th>Quantity</th><th>License plate</th><th>Batch / Serial</th><th>Expiration</th></tr></thead>
         <tbody>${receipts.map(entry=>`<tr><td>${h(entry.sku)}</td><td>${entry.qty} ${h(entry.unit)}</td><td>${h(entry.licensePlate)}</td>
@@ -132,6 +134,7 @@ function renderERP(state, ui) {
   const selected = records.find(r => r.id === ui.erpRecord);
   return shell(`${tools}
       ${selected ? card(selected) : `<h2>${name} · ${records.length}</h2>
+      ${key==="salesOrders" && state.entity==="FR02" ? renderSalesForm(state,ui) : ""}
       ${po && state.entity === "FR02" ? renderPurchasing(state,ui.professional) : ""}
       <div class="erp-tools"><input type="search" id="erp-search" data-scope="${h(scope)}" value="${h(filter.query)}" aria-label="${t("Rechercher", "Поиск")}"
         placeholder="${t("Rechercher par ID, nom, article…", "Поиск по номеру, названию, SKU…")}">
