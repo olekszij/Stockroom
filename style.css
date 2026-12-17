@@ -795,6 +795,41 @@ input.input-number {
   box-shadow: var(--shadow-lg);
 }
 
+.lesson-card-heading {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+}
+
+.lesson-card-heading > .warehouse-course-link {
+  margin: 0 16px 0 8px;
+}
+
+.warehouse-course-link {
+  display: inline-flex;
+  align-items: center;
+  width: fit-content;
+  padding: 5px 9px;
+  border: 2px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  background: var(--pastel-blue);
+  color: var(--primary-text);
+  font-size: 0.8rem;
+  font-weight: 800;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.warehouse-course-link:hover {
+  background: var(--primary-hover);
+  text-decoration: underline;
+}
+
+@media (max-width: 580px) {
+  .lesson-card-heading { grid-template-columns: minmax(0, 1fr); }
+  .lesson-card-heading > .warehouse-course-link { margin: 0 14px 12px; }
+}
+
 .lesson-toggle-btn {
   width: 100%;
   text-align: left;
@@ -1441,4 +1476,201 @@ button.hamburger-btn,
     padding: 7px 10px;
     font-size: 12px;
   }
+}
+
+/* Entrepôt 3D */
+.warehouse-3d { display: grid; gap: 20px; --workshop-ink: #221a2b; --workshop-shadow: 5px 5px 0 var(--workshop-ink); }
+.warehouse-heading, .warehouse-map-tools, .warehouse-camera { display: flex; align-items: center; gap: 10px; }
+.warehouse-heading, .warehouse-map-tools { justify-content: space-between; }
+.warehouse-heading h1 { font-size: clamp(2rem, 4vw, 3.65rem); line-height: 1.02; letter-spacing: -0.055em; font-weight: 900; }
+.warehouse-heading p { color: var(--text-muted); font-weight: 650; font-size: 0.9rem; }
+.warehouse-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(275px, 320px); align-items: start; gap: 18px; }
+.warehouse-side { display: grid; gap: 16px; min-width: 0; }
+.warehouse-map, .warehouse-inspector, .warehouse-exercise {
+  border: 3px solid var(--workshop-ink);
+  border-radius: 6px;
+  box-shadow: var(--workshop-shadow);
+  background: #fffaf0;
+  min-width: 0;
+}
+.warehouse-map { overflow: hidden; }
+.warehouse-map-tools { padding: 9px 12px; font-size: 0.93rem; border-bottom: 3px solid var(--workshop-ink); flex-wrap: wrap; }
+.warehouse-map-tools strong { font-weight: 900; }
+.warehouse-map-tools strong span { font-size: 0.77rem; font-weight: 650; color: var(--text-muted); }
+.warehouse-camera { gap: 5px; flex-wrap: wrap; }
+.warehouse-camera button { min-width: 34px; }
+.warehouse-map-guide {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 3px 12px;
+  padding: 9px 13px;
+  background: #ffe947;
+  border-bottom: 2px solid var(--workshop-ink);
+}
+.warehouse-map-guide strong { font-size: 1.02rem; font-weight: 900; }
+.warehouse-map-guide span { font-size: 0.82rem; }
+.warehouse-scene { height: clamp(420px, 66vh, 760px); background: #ded1ff; display: grid; place-items: center; }
+.warehouse-scene canvas { width: 100%; height: 100%; display: block; cursor: grab; }
+.warehouse-scene canvas:active { cursor: grabbing; }
+.warehouse-scene p { color: var(--workshop-ink); padding: 16px; text-align: center; }
+.warehouse-legend { display: flex; flex-wrap: wrap; gap: 6px 15px; list-style: none; padding: 11px 13px; border-top: 3px solid var(--workshop-ink); font-size: 0.81rem; font-weight: 720; }
+.warehouse-legend li { display: inline-flex; gap: 6px; align-items: center; }
+.warehouse-swatch { display: inline-block; width: 13px; height: 13px; border: 2px solid var(--workshop-ink); border-radius: 1px; }
+.warehouse-swatch[data-type="RECEP"] { background: #78e5b4; }
+.warehouse-swatch[data-type="BULK"] { background: #86b7ff; }
+.warehouse-swatch[data-type="PICK"] { background: #ffc94d; }
+.warehouse-swatch[data-type="EXPED"] { background: #ff92ae; }
+.warehouse-swatch[data-type="STAGE"] { background: #b9a2ff; }
+.warehouse-inspector, .warehouse-exercise { padding: 13px; }
+.warehouse-inspector label, .warehouse-exercise label { font-weight: 780; }
+.warehouse-inspector select { width: 100%; margin-top: 5px; }
+.warehouse-location-details { display: grid; gap: 6px; margin: 14px 0; font-size: 0.85rem; }
+.warehouse-location-details div { display: flex; gap: 12px; justify-content: space-between; padding-bottom: 5px; border-bottom: 1px solid var(--bg-surface-subtle); }
+.warehouse-location-details dd { text-align: right; font-weight: 650; }
+.warehouse-inspector h2, .warehouse-exercise h2 { font-size: 1.08rem; line-height: 1.2; font-weight: 900; }
+.warehouse-exercise h2 { margin: -13px -13px 0; padding: 12px 13px; background: #b9a2ff; border-bottom: 2px solid var(--workshop-ink); }
+.warehouse-pallets { list-style: none; display: grid; gap: 8px; margin-top: 8px; }
+.warehouse-pallets li { display: grid; gap: 4px; padding: 8px 9px; border: 2px solid var(--workshop-ink); border-radius: 4px; background: #fff0d3; font-size: 0.85rem; overflow-wrap: anywhere; }
+.warehouse-pallets small, .warehouse-muted { color: var(--text-muted); font-size: 0.82rem; }
+.warehouse-exercise-choice { display: grid; gap: 3px; font-size: 0.86rem; font-weight: 750; }
+.warehouse-exercise-choice select { max-width: 100%; }
+.warehouse-exercise { display: grid; gap: 10px; font-size: 0.87rem; }
+.warehouse-exercise > select, .warehouse-work > select { max-width: 100%; width: fit-content; }
+.warehouse-form { display: grid; gap: 6px; justify-items: start; }
+.warehouse-form .input-select { max-width: 100%; width: 100%; }
+.warehouse-form input[type="number"] { width: 7rem; }
+.warehouse-form button { margin-top: 3px; min-height: 36px; }
+.warehouse-inline { display: inline-flex; gap: 6px; justify-self: start; flex-wrap: wrap; }
+.warehouse-work, .warehouse-outbound { display: grid; gap: 8px; }
+.warehouse-exercise-list { display: grid; list-style: none; gap: 6px; }
+.warehouse-exercise-list li { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 7px; background: #f3eaff; padding: 8px; border: 2px solid var(--workshop-ink); border-radius: 4px; }
+.warehouse-meter { width: 100%; height: 16px; }
+.warehouse-feedback { padding: 7px 8px; border: 2px solid var(--workshop-ink); border-radius: 3px; background: #bafe99; color: var(--workshop-ink); font-size: 0.86rem; font-weight: 780; }
+.warehouse-feedback.is-error { background: #ffc0d0; }
+.warehouse-theory {
+  border: 2px solid var(--border-color);
+  border-radius: 5px;
+  background: #f3eaff;
+  padding: 12px;
+  color: var(--text-main);
+}
+.lesson-content > .warehouse-theory { padding: clamp(12px, 2vw, 22px); }
+.warehouse-theory h3 { font-size: 1.16rem; line-height: 1.2; margin-bottom: 12px; }
+.warehouse-theory dl { display: grid; gap: 11px; }
+.warehouse-theory dt { font-weight: 850; }
+.warehouse-theory dd, .warehouse-theory-check p { margin-top: 2px; }
+.warehouse-theory summary { font-weight: 820; cursor: pointer; }
+.warehouse-theory > summary + div { margin-top: 10px; }
+.warehouse-theory-check { margin-top: 12px; padding: 8px 10px; border: 2px solid var(--border-color); border-radius: 4px; background: #fffaf0; }
+.warehouse-theory-source { margin-top: 10px; font-size: 0.82rem; }
+.warehouse-theory-source a { color: var(--primary-text); }
+.warehouse-exercise-observe { border-left: 4px solid var(--workshop-ink); padding: 6px 8px; background: #fff1a8; font-weight: 700; }
+.warehouse-inspector .warehouse-exercise-observe, .warehouse-inspector .warehouse-theory { margin-top: 10px; font-size: 0.87rem; }
+.lesson-ru-goals { padding: 14px 18px; border: 2px solid var(--border-color); border-left: 6px solid var(--primary-text); border-radius: var(--radius-sm); background: var(--primary-subtle); }
+.lesson-ru-goals h3 { font-size: 1.06rem; margin-bottom: 6px; }
+.lesson-ru-goals ul, .lesson-ru-steps, .lesson-ru-sources { padding-left: 22px; }
+.lesson-ru-goals li + li, .lesson-ru-steps li + li { margin-top: 4px; }
+.lesson-theory-section p + p { margin-top: 10px; }
+.lesson-ru-sources { margin: 12px 0 0; font-size: 0.87rem; overflow-wrap: anywhere; }
+.lesson-ru-sources a { color: var(--primary-text); }
+.lesson-ru-steps { margin-bottom: 10px; }
+.lesson-ru-result { margin: 8px 0 12px; padding: 10px; border-left: 4px solid var(--success-text); background: var(--success-subtle); }
+.lesson-ru-result strong { display: block; }
+.lesson-ru-reference { display: grid; gap: 18px; margin-bottom: 24px; }
+.lesson-ru-reference-card { min-width: 0; padding: clamp(14px, 3vw, 25px); }
+.lesson-ru-reference-card h2 { font-size: 1.25rem; line-height: 1.3; }
+.lesson-ru-reference-card > p, .lesson-ru-reference-card > .warehouse-course-link { margin: 10px 0; }
+.lesson-ru-levels { display: grid; gap: 8px; }
+.lesson-ru-levels div { border-left: 4px solid var(--primary); padding: 8px 12px; background: var(--bg-surface-subtle); }
+.lesson-ru-levels dt { font-weight: 850; }
+.lesson-ru-levels code { font-size: 0.88em; }
+.lesson-ru-dimension-table th[scope="row"] { text-align: left; }
+.lesson-ru-flow { padding-left: 24px; }
+.lesson-ru-flow li { padding: 6px 0 6px 4px; }
+.lesson-ru-flow li::marker { font-weight: 850; color: var(--primary-text); }
+.teacher-lesson { gap: 12px; }
+.teacher-progress { display: grid; grid-template-columns: auto minmax(50px, 1fr) auto; align-items: center; gap: 8px 12px; max-width: 760px; }
+.teacher-progress > span { font-size: 0.88rem; font-weight: 800; }
+.teacher-progress progress { display: block; width: 100%; height: 0.75rem; accent-color: var(--primary-text); }
+.teacher-outline { position: relative; }
+.teacher-outline > summary, .teacher-question > summary, .teacher-reference > summary,
+.teacher-terms summary, .teacher-exercise-help summary { cursor: pointer; font-weight: 800; }
+.teacher-outline[open] { grid-column: 1 / -1; }
+.teacher-outline ol { margin: 8px 0 0; padding-left: 26px; }
+.teacher-outline button, .teacher-link {
+  appearance: none;
+  background: none;
+  border: 0;
+  color: var(--primary-text);
+  font: inherit;
+  font-weight: 750;
+  padding: 3px 4px;
+  text-align: left;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.teacher-outline [aria-current="step"] { background: var(--pastel-yellow); color: var(--text-main); }
+.teacher-step { max-width: 760px; padding: clamp(14px, 3vw, 22px); border: 2px solid var(--border-color); border-radius: var(--radius-md); background: var(--bg-surface); }
+.teacher-step h3 { font-size: clamp(1.2rem, 3vw, 1.65rem); line-height: 1.25; scroll-margin-top: 85px; }
+.teacher-explanation { margin-top: 10px; font-size: 1rem; line-height: 1.65; }
+.teacher-example { margin: 14px 0; padding: 10px 12px; background: var(--primary-subtle); border-left: 4px solid var(--primary-text); }
+.teacher-example strong { font-size: 0.9rem; }
+.teacher-example p { margin-top: 2px; }
+.teacher-terms { display: grid; gap: 6px; margin: 12px 0; }
+.teacher-terms details, .teacher-question, .teacher-reference, .teacher-exercise-help {
+  border: 1.5px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  padding: 8px 10px;
+  background: var(--bg-surface);
+}
+.teacher-question { background: var(--pastel-yellow-subtle); }
+.teacher-terms p, .teacher-question p, .teacher-reference p { margin-top: 6px; }
+.teacher-reference { margin-top: 14px; }
+.teacher-reference h4 { margin-top: 10px; }
+.teacher-navigation { display: flex; flex-wrap: wrap; gap: 8px; }
+.teacher-practice-steps { margin: 12px 0 16px; padding-left: 20px; }
+.teacher-practice-steps li + li { margin-top: 10px; }
+.teacher-result { margin-top: 3px; padding-left: 8px; border-left: 3px solid var(--pastel-mint-dark); }
+.teacher-practice-note { margin-top: 8px; font-weight: 800; }
+.teacher-quiz { border: 0; margin-top: 10px; min-width: 0; }
+.teacher-quiz legend { font-weight: 800; margin-bottom: 8px; }
+.teacher-feedback { padding: 8px 10px; border: 1.5px solid var(--border-color); border-radius: var(--radius-sm); margin: 10px 0; }
+.teacher-feedback.correct { background: var(--success-subtle); }
+.teacher-feedback.incorrect { background: var(--warning-subtle); }
+.teacher-current-action { padding: 8px 10px; border-left: 4px solid var(--workshop-ink); background: var(--pastel-yellow-subtle); }
+.teacher-current-action .teacher-link { margin-top: 4px; font-size: 0.84rem; }
+.teacher-exercise-help { margin-top: 8px; font-size: 0.84rem; }
+.teacher-exercise-help details + details { margin-top: 7px; }
+.teacher-exercise-help dl { margin-top: 6px; }
+.teacher-exercise-help dt { font-weight: 800; margin-top: 6px; }
+.teacher-screen-help { margin: 0 0 14px; max-width: 880px; }
+.warehouse-inspector .teacher-current-action { margin: 8px 0; font-size: 0.86rem; }
+.app-language {
+  border: 2px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  padding: 5px 3px;
+  background: var(--pastel-lavender);
+  box-shadow: var(--shadow-sm);
+  color: var(--text-main);
+  font: inherit;
+  font-size: 0.83rem;
+  font-weight: 850;
+  cursor: pointer;
+}
+@media (min-width: 760px) {
+  .lesson-content > .warehouse-theory dl { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 24px; }
+}
+
+@media (max-width: 920px) {
+  .warehouse-grid { grid-template-columns: minmax(0, 1fr); }
+  .warehouse-side { grid-template-columns: repeat(auto-fit, minmax(min(100%, 290px), 1fr)); align-items: start; }
+  .warehouse-scene { height: clamp(325px, 61vh, 520px); }
+}
+@media (max-width: 600px) {
+  .warehouse-heading { align-items: start; flex-direction: column; }
+  .warehouse-exercise-choice { width: 100%; }
+  .warehouse-map-tools { gap: 5px; padding-inline: 8px; }
+  .warehouse-scene { height: clamp(285px, 81vw, 440px); }
 }

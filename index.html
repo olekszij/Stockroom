@@ -4,7 +4,11 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Stockroom — Mini WMS & Formation</title>
-  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="style.css?v=teacher">
+  <link rel="stylesheet" href="erp.css?v=tracking">
+  <script type="importmap">
+    {"imports":{"three":"./vendor/three/three.module.min.js"}}
+  </script>
 </head>
 <body>
 
@@ -19,14 +23,17 @@
         </div>
       </button>
       <div class="d365-context-badge" title="Hiérarchie organisationnelle Dynamics 365">
-        <div class="d365-context-item hide-mobile">
-          <span class="d365-context-label">Entité</span>
-          <span class="d365-context-val">FR01</span>
+        <div class="d365-context-item">
+          <label class="d365-context-label hide-mobile" for="entity-select">Entité</label>
+          <select class="d365-wh-select" id="entity-select" data-action="switch-entity" aria-label="Legal entity">
+            <option value="FR01" title="Maison Lumière France SAS">FR01</option>
+            <option value="FR02" title="Lyon Distribution SAS">FR02</option>
+          </select>
         </div>
         <div class="d365-context-sep hide-mobile">/</div>
         <div class="d365-context-item hide-mobile">
           <span class="d365-context-label">Site</span>
-          <span class="d365-context-val">Ivry</span>
+          <span class="d365-context-val" id="company-site">Ivry</span>
         </div>
         <div class="d365-context-sep hide-mobile">/</div>
         <div class="d365-context-item">
@@ -38,10 +45,11 @@
         </div>
       </div>
       <div class="header-actions">
-        <button class="btn btn-secondary btn-sm" id="btn-text-size-toggle" data-action="toggle-text-size" title="Agrandir / réduire la taille du texte" aria-label="Agrandir / réduire la taille du texte">
-          <svg class="ui-icon" viewBox="0 0 24 24"><path d="m3 16 4-10 4 10"/><path d="M5 12h4"/><path d="m15 16 3-7 3 7"/><path d="M16.5 13.5h3"/></svg>
-          <span class="hide-mobile">Texte</span>
-        </button>
+        <button class="btn btn-secondary btn-sm" data-action="nav-tab" data-tab="erp" aria-controls="tab-content">ERP</button>
+        <select class="app-language" id="app-language" data-action="app-language" aria-label="Langue">
+          <option value="fr" lang="fr">FR</option>
+          <option value="ru" lang="ru">RU</option>
+        </select>
         <button class="btn btn-secondary btn-sm hamburger-btn" id="btn-hamburger" data-action="toggle-mobile-menu" aria-label="Menu de navigation" aria-expanded="false" title="Menu">
           <svg class="ui-icon icon-hamburger" viewBox="0 0 24 24"><line x1="4" x2="20" y1="12" y2="12"/><line x1="4" x2="20" y1="6" y2="6"/><line x1="4" x2="20" y1="18" y2="18"/></svg>
           <svg class="ui-icon icon-close" style="display: none;" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
@@ -56,7 +64,11 @@
         <button class="nav-tab-btn" role="tab" data-action="nav-tab" data-tab="formation" aria-controls="tab-content" aria-current="page">
           <svg class="ui-icon" viewBox="0 0 24 24"><path d="M22 10v6M2 10l10-5 10 5-10 5z"/><path d="M6 12v5c3 3 9 3 12 0v-5"/></svg>
           <span>Formation</span>
-          <span class="tab-badge" id="badge-training-progress">0/8</span>
+          <span class="tab-badge" id="badge-training-progress">0/9</span>
+        </button>
+        <button class="nav-tab-btn" role="tab" data-action="nav-tab" data-tab="warehouse-3d" aria-controls="tab-content">
+          <svg class="ui-icon" viewBox="0 0 24 24"><path d="m12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5m-9 5v10"/></svg>
+          <span>Entrepôt 3D</span>
         </button>
         <button class="nav-tab-btn" role="tab" data-action="nav-tab" data-tab="dashboard" aria-controls="tab-content">
           <svg class="ui-icon" viewBox="0 0 24 24"><path d="M3 3v18h18"/><path d="M18 17V9"/><path d="M13 17V5"/><path d="M8 17v-3"/></svg>
@@ -111,6 +123,20 @@
        6. SELF-TESTS
        7. BOOT
   -->
-  <script src="app.js"></script>
+  <script src="stockroom-language.js?v=ru"></script>
+  <script src="stockroom-russian-ui.js?v=plain-ru"></script>
+  <script src="stockroom-russian-course.js?v=plain-ru"></script>
+  <script src="stockroom-teacher-content.js?v=teacher"></script>
+  <script src="stockroom-teacher.js?v=teacher"></script>
+  <script src="warehouse-canvas.js?v=modules"></script>
+  <script src="warehouse-lessons.js?v=ru"></script>
+  <script src="warehouse-view.js?v=modules"></script>
+  <script src="company.js?v=tracking"></script>
+  <script src="putaway-lab.js?v=tracking"></script>
+  <script src="erp-guide.js?v=icons"></script>
+  <script src="erp-terminal.js"></script>
+  <script src="erp-workspace.js?v=tracking"></script>
+  <script src="erp.js?v=tracking"></script>
+  <script src="app.js?v=tracking"></script>
 </body>
 </html>

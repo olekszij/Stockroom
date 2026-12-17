@@ -7,7 +7,8 @@
 
     const D365_SETUP = {
       legalEntities: [
-        { id: "FR01", name: "Maison Lumière France SAS", currency: "EUR" }
+        { id: "FR01", name: "Maison Lumière France SAS", currency: "EUR" },
+        { id: "FR02", name: "Lyon Distribution SAS", currency: "EUR" }
       ],
       sites: [
         { id: "SITE-01", name: "Ivry-sur-Seine", legalEntityId: "FR01" }
@@ -282,7 +283,9 @@
           from: item.from,
           to: item.transit || "STAGE",
           licensePlate: item.licensePlate,
+          taskId: item.taskId,
           batch: item.batch || null,
+          serial: item.serial || null,
           directive: item.directive || null,
           status: "Open" // Open | Closed
         });
@@ -295,7 +298,9 @@
           from: item.transit || "STAGE",
           to: item.to || "",
           licensePlate: item.licensePlate,
+          taskId: item.taskId,
           batch: item.batch || null,
+          serial: item.serial || null,
           directive: item.directive || null,
           status: "Open" // Open | Closed
         });
@@ -318,105 +323,198 @@
       return work;
     }
 
-    // Execute a Work line (strictly enforces D365 Pick before Put sequence)
+    function findLinkedWork(state, task) {
+      const type = task.type === "putaway" ? "PO" : "SO";
+      for (const work of state.works || []) {
+        if (work.orderType !== type || work.ref !== task.ref || work.status === "Cancelled") continue;
+        const pick = work.lines.find(line => line.workType === "Pick" && (line.taskId ? line.taskId === task.id :
+          line.sku === task.sku && line.licensePlate === task.licensePlate && line.qty === task.qty && line.from === task.from &&
+          work.lines.some(put => put.lineNum === line.lineNum + 1 && put.to === task.to && put.status !== "Closed")));
+        if (pick) return { work, pick };
+      }
+      return null;
+    }
+
+    function findWorkStock(state, work, pick) {
+      return state.stock.find(row => row.warehouse === work.warehouse && row.location === pick.from &&
+        row.sku === pick.sku && row.licensePlate === pick.licensePlate && row.qty >= pick.qty &&
+        (work.orderType === "PO" || (row.status === "Disponible" && row.reservedQty >= pick.qty)));
+    }
+
+    function validateWorkDestination(state, work, dest, qty, pick) {
+      const location = state.locations.find(entry => entry.code === dest && entry.warehouse === work.warehouse);
+      if (!location || (work.orderType === "SO" ? location.type !== "EXPED" : location.isDock)) {
+        return `Emplacement de destination ${dest || "non renseigné"} invalide.`;
+      }
+      if (work.orderType === "REPLEN" && location.type !== "PICK") return "Choisissez un emplacement de picking.";
+      if (state.entity === "FR02" && work.orderType === "PO") {
+        const pending = state.tasks.filter(t => t.type === "putaway" && !t.done && t.to === dest && t.id !== pick.taskId);
+        const reserved = pending.reduce((total,t) => total + t.qty, 0);
+        if (qty + reserved > getLocationPhysicalFreeSpace(state,dest)) return "Capacité déjà affectée ou insuffisante : " + dest;
+        const profile = companyProfiles(state).find(p => p.id === location.profile);
+        if (!profile?.allowMixedItems && (pending.some(t => t.sku !== pick.sku) ||
+            state.stock.some(row => row.location === dest && row.qty > 0 && row.sku !== pick.sku)))
+          return "Profil incompatible avec le mélange de références : " + dest;
+      }
+      if (qty > getLocationPhysicalFreeSpace(state, dest)) return `Capacité insuffisante pour ${dest} (${qty} unités requises).`;
+      return null;
+    }
+
+    // Work and legacy tasks both use the same physical move. Each open Pick owns its transit stock.
     function executeWorkLine(state, workId, lineNum, chosenDest = null) {
-      if (!state.works) return { error: "Aucun travail enregistré." };
-      const work = state.works.find(w => w.id === workId);
-      if (!work) return { error: `Travail ${workId} introuvable.` };
-      if (work.status === "Closed" || work.status === "Cancelled") {
-        return { error: `Le travail ${workId} est déjà clôturé ou annulé.` };
+      const work = (state.works || []).find(entry => entry.id === workId);
+      if (!work || work.status === "Closed" || work.status === "Cancelled") return { error: `Travail ${workId} indisponible.` };
+      const line = work.lines.find(entry => entry.lineNum === lineNum);
+      if (!line || line.status === "Closed") return { error: `Ligne de travail #${lineNum} indisponible.` };
+
+      const isPick = line.workType === "Pick";
+      const pick = isPick ? line : work.lines.find(entry => entry.lineNum === lineNum - 1 && entry.workType === "Pick");
+      if (!pick || (!isPick && pick.status !== "Closed")) {
+        return { error: "Validez d’abord le prélèvement (Pick) correspondant." };
+      }
+      const put = isPick ? work.lines.find(entry => entry.lineNum === lineNum + 1 && entry.workType === "Put") : line;
+      if (!put) return { error: "Ligne de dépose introuvable." };
+      const destination = chosenDest || put.to;
+      if (!isPick || chosenDest) {
+        const error = validateWorkDestination(state, work, destination, line.qty, pick);
+        if (error) return { error };
       }
 
-      const line = work.lines.find(l => l.lineNum === lineNum);
-      if (!line) return { error: `Ligne de travail #${lineNum} introuvable.` };
-      if (line.status === "Closed") {
-        return { error: `Cette ligne de travail #${lineNum} est déjà clôturée.` };
+      const transitId = `TRANSIT-${work.id}-${pick.lineNum}`;
+      const transit = !isPick && state.stock.find(row => row.id === transitId);
+      // Older saves can have a validated Pick whose stock still sits at the source.
+      const source = transit || findWorkStock(state, work, pick);
+      if (!source || source.qty < line.qty) return { error: `Stock physique insuffisant pour ${line.licensePlate} en ${pick.from}.` };
+
+      const target = isPick ? pick.to : destination;
+      const reservedQty = isPick || work.orderType === "SO" ? line.qty : 0;
+      const outboundOrder = !isPick && work.orderType === "SO" ? work.ref : undefined;
+      const existing = !isPick && state.stock.find(row => row.warehouse === work.warehouse && row.location === target &&
+        row.sku === source.sku && row.licensePlate === source.licensePlate && row.status === source.status &&
+        row.batch === source.batch && row.expDate === source.expDate && row.outboundOrder === outboundOrder);
+      if (existing) {
+        existing.qty += line.qty;
+        existing.reservedQty = (existing.reservedQty || 0) + reservedQty;
+      } else {
+        state.stock.push({ ...source, id: isPick ? transitId : `MOVE-${work.id}-${lineNum}`,
+          location: target, qty: line.qty, reservedQty, outboundOrder });
       }
+      source.qty -= line.qty;
+      source.reservedQty = Math.max(0, (source.reservedQty || 0) - line.qty);
+      if (source.qty === 0) state.stock = state.stock.filter(row => row !== source);
 
-      // D365 Rule: Put line can ONLY be executed after the paired Pick line is Closed
-      if (line.workType === "Put") {
-        const pairedPick = work.lines.find(l => l.lineNum === lineNum - 1 && l.workType === "Pick");
-        if (pairedPick && pairedPick.status !== "Closed") {
-          return { error: "Règle D365 : Impossible d'effectuer la dépose (Put). Vous devez d'abord valider le prélèvement (Pick) correspondant." };
+      line.status = "Closed";
+      work.status = isPick ? "In progress" : work.lines.every(entry => entry.status === "Closed") ? "Closed" : "In progress";
+      if (!isPick) {
+        const taskType = work.orderType === "PO" ? "putaway" : "pick";
+        const task = state.tasks.find(entry => !entry.done && (line.taskId ? entry.id === line.taskId :
+          entry.type === taskType && entry.ref === work.ref && entry.from === pick.from && entry.to === line.to &&
+          entry.sku === line.sku && entry.qty === line.qty && entry.licensePlate === line.licensePlate));
+        if (task && work.orderType !== "REPLEN") {
+          task.to = destination;
+          task.done = true;
         }
-
-        const dest = chosenDest || line.to;
-        if (!dest || dest.trim() === "") {
-          return { error: "Veuillez sélectionner un emplacement de dépose." };
-        }
-
-        // Validate destination capacity if non-dock
-        const loc = state.locations.find(l => l.code === dest);
-        if (!loc) return { error: `Emplacement de destination ${dest} invalide.` };
-        if (!loc.isDock) {
-          const physFree = getLocationPhysicalFreeSpace(state, dest);
-          if (line.qty > physFree) {
-            return { error: `Capacité dépassée pour ${dest} : libre ${physFree}, requis ${line.qty}.` };
-          }
-        }
-
-        // Move stock to destination
-        if (work.orderType === "PO") {
-          adjustStock(state, line.sku, "RECEPTION", -line.qty, { licensePlate: line.licensePlate });
-          adjustStock(state, line.sku, dest, line.qty, {
-            warehouse: work.warehouse,
-            licensePlate: line.licensePlate,
-            batch: line.batch,
-            status: "Disponible"
-          });
-          // Sync legacy task
-          const legacyTask = state.tasks.find(t => t.ref === work.ref && t.type === "putaway" && t.sku === line.sku && !t.done);
-          if (legacyTask) { legacyTask.to = dest; legacyTask.done = true; }
-        } else if (work.orderType === "SO") {
-          adjustStock(state, line.sku, line.from, -line.qty, { licensePlate: line.licensePlate });
-          adjustStock(state, line.sku, "EXPEDITION", line.qty, {
-            warehouse: work.warehouse,
-            licensePlate: line.licensePlate,
-            batch: line.batch,
-            status: "Disponible"
-          });
-          // Sync legacy task
-          const legacyTask = state.tasks.find(t => t.ref === work.ref && t.type === "pick" && t.sku === line.sku && !t.done);
-          if (legacyTask) { legacyTask.done = true; }
-        }
-
-        line.to = dest;
-        line.status = "Closed";
-        addLog(state, `Dépose (Put) validée : ${line.qty}x ${line.sku} (LP: ${line.licensePlate}) déposés en ${dest} (Travail: ${work.id}).`);
-
-        if (work.lines.every(l => l.status === "Closed")) {
-          work.status = "Closed";
-          addLog(state, `Travail ${work.id} entièrement clôturé (Closed).`);
-
-          if (work.orderType === "SO") {
-            const so = state.salesOrders.find(s => s.id === work.ref);
-            if (so) {
-              const soWorks = state.works.filter(w => w.ref === so.id && w.orderType === "SO");
-              if (soWorks.every(w => w.status === "Closed")) {
-                so.status = "picked";
-                addLog(state, `Commande client ${so.id} prête pour expédition (statut: picked).`);
-              }
-            }
-          }
-        }
-        return { success: true, work };
+        line.to = destination;
       }
-
-      if (line.workType === "Pick") {
-        line.status = "Closed";
-        work.status = "In progress";
-        addLog(state, `Prélèvement (Pick) validé : ${line.qty}x ${line.sku} (LP: ${line.licensePlate}) prélevés en ${line.from} (Travail: ${work.id}).`);
-        return { success: true, work };
+      addLog(state, `${isPick ? "Prélèvement (Pick)" : "Dépose (Put)"} validé : ${line.qty}x ${line.sku} (${line.licensePlate}) de ${line.from} vers ${target} (${work.id}).`);
+      if (work.status === "Closed") {
+        addLog(state, `Travail ${work.id} entièrement clôturé (Closed).`);
+        const so = work.orderType === "SO" && state.salesOrders.find(entry => entry.id === work.ref);
+        if (so && state.works.filter(entry => entry.ref === work.ref && entry.orderType === "SO").every(entry => entry.status === "Closed")) {
+          so.status = "picked";
+          addLog(state, `Commande client ${so.id} prête pour expédition (statut: picked).`);
+        }
       }
+      return { success: true, work };
+    }
 
-      return { error: "Type de travail non supporté." };
+    function completeLinkedTask(state, task, linked, destination) {
+      const { work, pick } = linked;
+      const error = validateWorkDestination(state, work, destination, pick.qty, pick);
+      if (error) return { error };
+      if (pick.status !== "Closed") {
+        const result = executeWorkLine(state, work.id, pick.lineNum);
+        if (result.error) return result;
+      }
+      return executeWorkLine(state, work.id, pick.lineNum + 1, destination);
+    }
+
+    const replenishmentRule = { warehouse: "WH-MAIN", sku: "CAF-1KG", to: "B-01-02", min: 20, max: 80 };
+
+    function getReplenishmentPlan(state, rule = replenishmentRule) {
+      const targetStock = state.stock.filter(row => row.warehouse === rule.warehouse && row.location === rule.to && row.sku === rule.sku);
+      const available = targetStock.reduce((sum, row) => sum + (row.status === "Disponible" ? row.qty - (row.reservedQty || 0) : 0), 0);
+      const pending = state.works.find(work => work.orderType === "REPLEN" && work.warehouse === rule.warehouse &&
+        work.status !== "Closed" && work.status !== "Cancelled" &&
+        work.lines.some(line => line.workType === "Put" && line.sku === rule.sku && line.to === rule.to && line.status !== "Closed"));
+      const sourceLocations = new Set(state.locations.filter(location => location.warehouse === rule.warehouse && location.type === "BULK").map(location => location.code));
+      const candidates = state.stock.filter(row => row.warehouse === rule.warehouse && sourceLocations.has(row.location) &&
+        row.sku === rule.sku && row.status === "Disponible" && row.qty > (row.reservedQty || 0)).sort((a, b) =>
+        (a.expDate || "9999").localeCompare(b.expDate || "9999"));
+      let remaining = Math.min(rule.max - available, getLocationFreeSpace(state, rule.to));
+      const lines = [];
+      if (available < rule.min && !pending) {
+        for (const row of candidates) {
+          if (remaining <= 0) break;
+          const qty = Math.min(remaining, row.qty - (row.reservedQty || 0));
+          lines.push({ row, qty });
+          remaining -= qty;
+        }
+      }
+      return { available, pending, lines };
+    }
+
+    function generateReplenishment(state, warehouse) {
+      const rule = replenishmentRule;
+      if (warehouse !== rule.warehouse) return { error: "Aucun seuil Min/Max pour cet entrepôt." };
+      const plan = getReplenishmentPlan(state, rule);
+      if (plan.pending) return { error: `Le travail ${plan.pending.id} est déjà en cours.` };
+      if (plan.available >= rule.min) return { error: "Le stock disponible est au-dessus du seuil de déclenchement." };
+      if (!plan.lines.length) return { error: "Pas de réserve disponible ou de capacité pour ce réapprovisionnement." };
+      const lines = plan.lines.map(({ row, qty }) => {
+        row.reservedQty = (row.reservedQty || 0) + qty;
+        return { sku: rule.sku, qty, from: row.location, to: rule.to, licensePlate: row.licensePlate,
+          batch: row.batch, directive: `Min ${rule.min} / Max ${rule.max}` };
+      });
+      const work = createWorkOrder(state, "REPLEN", rule.to, "WT-REPLEN", lines, warehouse);
+      addLog(state, `Travail ${work.id} créé pour réapprovisionner ${rule.to} (${rule.sku}).`);
+      return { work };
+    }
+
+    function executeScannedWork(state, workId, lineNum, locationCode, licensePlate, destination) {
+      const work = state.works.find(entry => entry.id === workId);
+      const line = work?.lines.find(entry => entry.lineNum === lineNum);
+      if (!line) return { error: "Ligne de travail introuvable." };
+      const expectedLocation = line.workType === "Pick" ? line.from : (destination || line.to);
+      if (!expectedLocation || locationCode.trim().toUpperCase() !== expectedLocation.toUpperCase()) {
+        return { error: "Le code d’emplacement scanné ne correspond pas à la ligne." };
+      }
+      if (!line.licensePlate || licensePlate.trim().toUpperCase() !== line.licensePlate.toUpperCase()) {
+        return { error: "La plaque LP scannée ne correspond pas à la ligne." };
+      }
+      const result = executeWorkLine(state, workId, lineNum, destination);
+      if (!result.error) line.scanned = true;
+      return result;
+    }
+
+    function restoreWarehouseCounters(state) {
+      const highest = (values, prefix, minimum) => values.reduce((max, value) =>
+        value?.startsWith(prefix) ? Math.max(max, Number(value.slice(prefix.length)) || 0) : max, minimum);
+      _taskCounter = highest(state.tasks.map(task => task.id), "TSK-", _taskCounter);
+      _workCounter = highest(state.works.map(work => work.id), "WRK-", _workCounter);
+      _waveCounter = highest(state.waves.map(wave => wave.id), "WAV-", _waveCounter);
+      _lpCounter = highest([
+        ...state.stock.map(row => row.licensePlate),
+        ...state.tasks.map(task => task.licensePlate),
+        ...state.works.flatMap(work => work.lines.map(line => line.licensePlate))
+      ], "LP-", _lpCounter);
     }
 
     // Helper: Add or subtract stock at a location with D365 dimensions
     function adjustStock(state, sku, locationCode, deltaQty, options = {}) {
       const loc = state.locations.find(l => l.code === locationCode);
       const wh = options.warehouse || (loc ? loc.warehouse : "WH-MAIN");
-      const site = options.site || "SITE-01";
+      const site = options.site || state.site || "SITE-01";
       const lp = options.licensePlate || (options.requireLP ? generateLicensePlate() : null);
       const status = options.status || "Disponible";
       const batch = options.batch !== undefined ? options.batch : null;
@@ -429,7 +527,7 @@
           s.location === locationCode && 
           (!lp || s.licensePlate === lp) &&
           s.status === status &&
-          s.batch === batch
+          s.batch === batch && (s.serial||null)===(options.serial||null)
         );
         if (row) {
           row.qty += deltaQty;
@@ -441,6 +539,7 @@
             warehouse: wh,
             location: locationCode,
             licensePlate: lp || generateLicensePlate(),
+            serial: options.serial || null,
             batch: batch,
             expDate: expDate,
             status: status,
@@ -509,130 +608,144 @@
       return Math.max(0, loc.capacity - currentUsed);
     }
 
-    // D365 Location Directive Engine: finds matching directive by orderType, workType, warehouse, and sequence
-    function findLocationDirective(state, orderType, workType, warehouse = "WH-MAIN", itemZone = null) {
-      const directives = (state.locationDirectives || [])
-        .filter(d => d.orderType === orderType && d.workType === workType && (d.warehouse === warehouse || d.warehouse === "ALL"))
+    function getLocationDirectives(state, orderType, workType, warehouse) {
+      return (state.locationDirectives || [])
+        .filter(directive => directive.orderType === orderType && directive.workType === workType &&
+          (directive.warehouse === warehouse || directive.warehouse === "ALL"))
         .sort((a, b) => a.sequence - b.sequence);
-
-      if (directives.length === 0) return null;
-
-      if (itemZone) {
-        const zoneMatch = directives.find(d => d.targetZone === itemZone || d.targetZone === "ZONE-STORAGE" || d.targetZone === "ALL");
-        if (zoneMatch) return zoneMatch;
-      }
-      return directives[0];
     }
 
-    // Putaway Plan pure function driven by D365 Location Directives
-    function planPutaway(state, sku, qty, poId, options = {}) {
-      const item = state.items.find(i => i.sku === sku);
+    function findLocationDirective(state, orderType, workType, warehouse = "WH-MAIN") {
+      return getLocationDirectives(state, orderType, workType, warehouse)[0] || null;
+    }
+
+    function changeDirectivePriority(state, id, direction) {
+      const directive = state.locationDirectives.find(entry => entry.id === id);
+      if (!directive) return { error: "Directive introuvable." };
+      const directives = getLocationDirectives(state, directive.orderType, directive.workType, directive.warehouse);
+      const peer = directives[directives.indexOf(directive) + direction];
+      if (!peer) return { error: "La directive est déjà en bout de liste." };
+      [directive.sequence, peer.sequence] = [peer.sequence, directive.sequence];
+      state.directivePriorityChanged = true;
+      return { success: true };
+    }
+
+    function getPutawayChoices(state, sku, warehouse, trace) {
+      const item = state.items.find(entry => entry.sku === sku);
       if (!item) return [];
-
-      const targetWh = options.warehouse || "WH-MAIN";
-      const directive = findLocationDirective(state, "PO", "Put", targetWh, item.zone) || {
-        sequence: 10,
-        targetZone: item.zone,
-        description: `Directive par défaut : zone ${item.zone}`
-      };
-
-      const targetZone = directive.targetZone === "ALL" ? item.zone : directive.targetZone;
-      const candidates = state.locations.filter(l => !l.isDock && l.warehouse === targetWh && (l.zone === targetZone || targetZone === "ZONE-STORAGE"));
-      
-      const scored = candidates.map(loc => {
-        const skuQtyInLoc = state.stock
-          .filter(s => s.location === loc.code && s.sku === sku)
-          .reduce((sum, s) => sum + s.qty, 0);
-        const freeSpace = getLocationFreeSpace(state, loc.code);
-        return {
-          code: loc.code,
-          hasSku: skuQtyInLoc > 0,
-          freeSpace: freeSpace
-        };
-      });
-
-      // Sort: locations holding sku first, then most free space descending
-      scored.sort((a, b) => {
-        if (a.hasSku !== b.hasSku) {
-          return a.hasSku ? -1 : 1;
+      const directives = getLocationDirectives(state, "PO", "Put", warehouse);
+      if (!directives.length) directives.push({ targetZone: item.zone, name: "Directive par défaut" });
+      const seen = new Set();
+      const choices = [];
+      const profiles = companyProfiles(state);
+      for (const directive of directives) {
+        const candidates = [];
+        const checks = [];
+        for (const location of state.locations) {
+          if (location.warehouse !== warehouse) continue;
+          const {code,zone,profile} = location;
+          const check = {code,zone,profile};
+          if (trace) checks.push(check);
+          if (location.isDock) check.reason = "dock";
+          else if (seen.has(code)) check.reason = "prior";
+          else if (!["ALL","ZONE-STORAGE",zone].includes(directive.targetZone)) check.reason = "zone";
+          if (check.reason) continue;
+          const freeSpace = getLocationFreeSpace(state, code);
+          if (trace) {
+            check.free = freeSpace;
+            check.pending = getLocationPhysicalFreeSpace(state,code) - freeSpace;
+          }
+          if (!freeSpace) {
+            check.reason = check.pending ? "planned" : "full";
+            continue;
+          }
+          const stock = state.stock.filter(row => row.warehouse === warehouse && row.location === code && row.qty > 0);
+          const pending = state.tasks.filter(task => task.type === "putaway" && !task.done && task.to === code);
+          if (profiles.find(p => p.id === profile)?.allowMixedItems === false &&
+              (stock.some(row => row.sku !== sku) || pending.some(task => task.sku !== sku))) {
+            check.reason = "mixed";
+            continue;
+          }
+          const hasSku = stock.some(row => row.sku === sku);
+          const incoming = pending.some(task=>task.sku===sku);
+          check.reason = hasSku ? "same" : incoming ? "incoming" : "eligible";
+          candidates.push({code,hasSku,incoming,freeSpace,directive});
+          seen.add(code);
         }
-        return b.freeSpace - a.freeSpace;
-      });
+        candidates.sort((a,b) => Number(b.hasSku) - Number(a.hasSku) || Number(b.incoming) - Number(a.incoming) || b.freeSpace - a.freeSpace);
+        choices.push(...candidates);
+        if (trace) trace.push({id:directive.id,sequence:directive.sequence,zone:directive.targetZone,checks});
+      }
+      return choices;
+    }
 
-      const newTasks = [];
+    // Read-only allocation shared by receipts and acceptance tests. No task or LP counters.
+    function evaluatePutaway(state, sku, qty, warehouse) {
+      const trace = [], allocations = [];
       let remaining = qty;
-      const lp = options.licensePlate || generateLicensePlate();
-      const directiveDesc = directive.description || `Directive ${directive.sequence}, ligne 1 : zone ${targetZone}`;
-
-      for (const cand of scored) {
+      const dock = state.locations.find(l => l.warehouse === warehouse && l.type === "RECEP");
+      if (!dock || !state.items.some(i => i.sku === sku) || !Number.isFinite(qty) || qty <= 0) return null;
+      for (const candidate of getPutawayChoices(state,sku,warehouse,trace)) {
         if (remaining <= 0) break;
-        if (cand.freeSpace <= 0) continue;
-
-        const take = Math.min(remaining, cand.freeSpace);
-        newTasks.push({
-          id: generateTaskId(),
-          type: "putaway",
-          sku: sku,
-          qty: take,
-          licensePlate: lp,
-          from: "RECEPTION",
-          to: cand.code,
-          ref: poId,
-          directive: directiveDesc,
-          done: false
-        });
-        remaining -= take;
-        cand.freeSpace -= take;
+        const quantity = Math.min(remaining,candidate.freeSpace);
+        const {id,sequence,name} = candidate.directive;
+        allocations.push({code:candidate.code,qty:quantity,directive:sequence ? `Directive ${sequence} · ${id} · ${name}` : name});
+        remaining -= quantity;
       }
+      return {sku,qty,warehouse,from:dock.code,trace,allocations,remaining};
+    }
 
-      if (remaining > 0) {
-        newTasks.push({
-          id: generateTaskId(),
-          type: "putaway",
-          sku: sku,
-          qty: remaining,
-          licensePlate: lp,
-          from: "RECEPTION",
-          to: "",
-          ref: poId,
-          directive: `${directiveDesc} (Capacité saturée)`,
-          done: false
-        });
-      }
-
-      return newTasks;
+    function planPutaway(state, sku, qty, poId, options = {}) {
+      const decision = options.decision || evaluatePutaway(state,sku,qty,options.warehouse || "WH-MAIN");
+      if (!decision) return [];
+      const licensePlate = options.licensePlate || generateLicensePlate();
+      const lines = [...decision.allocations];
+      if (decision.remaining) lines.push({code:"",qty:decision.remaining,directive:"Aucun emplacement proposé : capacité ou profil incompatible."});
+      return lines.map(line => ({id:generateTaskId(),type:"putaway",sku,qty:line.qty,licensePlate,
+        from:decision.from,to:line.code,ref:poId,directive:line.directive,done:false}));
     }
 
     // 1. receive(po, lineIndex, qty)
     // Clamps qty to what remains, creates LP on RECEPTION, creates putaway tasks, logs it.
-    function receive(state, poId, lineIndex, requestedQty) {
+    function receive(state, poId, lineIndex, requestedQty, fields = {}) {
       const po = state.purchaseOrders.find(p => p.id === poId);
       if (!po || !po.lines[lineIndex]) return { state, error: "Commande ou ligne introuvable." };
 
+      const warehouse = po.warehouse || "WH-MAIN";
+      const dock = state.locations.find(location => location.warehouse === warehouse && location.type === "RECEP");
+      if (!dock) return { error: "Quai de réception introuvable." };
       const line = po.lines[lineIndex];
       const remains = Math.max(0, line.ordered - line.received);
-      const actualQty = Math.max(0, Math.min(Number(requestedQty) || 0, remains));
+      const item = state.items.find(i => i.sku === line.sku);
+      if (!item) return {error:"Unknown item."};
+      const tracked = state.entity==="FR02" ? validateTrackedReceipt(state,item,requestedQty,remains,fields) : null;
+      if (tracked?.error) return tracked;
+      const actualQty = tracked?.amount ?? Math.max(0, Math.min(Number(requestedQty) || 0, remains));
 
       if (actualQty <= 0) {
         return { state, error: "Quantité à réceptionner invalide ou commande déjà soldée." };
       }
 
       const lp = generateLicensePlate();
-      const item = state.items.find(i => i.sku === line.sku);
-      const batch = item && item.tracking === "batch" ? "LOT-" + line.sku.split("-")[0] + "-REC" : null;
-      const expDate = item && item.tracking === "batch" ? "2027-06-30" : null;
+      const batch = tracked ? tracked.batch : item.tracking==="batch" ? "LOT-"+line.sku.split("-")[0]+"-REC" : null;
+      const expDate = tracked ? tracked.expDate : batch ? "2027-06-30" : null;
+      const serial = tracked?.serial || null;
+      if (tracked) (state.receipts ||= []).push({poId,lineIndex,warehouse,sku:line.sku,qty:actualQty,unit:item.unit,
+        serial,batch,expDate,licensePlate:lp});
 
       line.received += actualQty;
-      adjustStock(state, line.sku, "RECEPTION", actualQty, {
-        warehouse: po.warehouse || "WH-MAIN",
+      adjustStock(state, line.sku, dock.code, actualQty, {
+        warehouse,
         licensePlate: lp,
+        serial,
         batch: batch,
         expDate: expDate,
         status: "Disponible"
       });
 
+      const decision = evaluatePutaway(state,line.sku,actualQty,warehouse);
       const putawayTasks = planPutaway(state, line.sku, actualQty, po.id, {
-        warehouse: po.warehouse || "WH-MAIN",
+        decision, warehouse,
         licensePlate: lp
       });
       state.tasks.push(...putawayTasks);
@@ -642,16 +755,19 @@
         const linesData = putawayTasks.map(t => ({
           sku: t.sku,
           qty: t.qty,
-          from: "RECEPTION",
+          from: dock.code,
           to: t.to,
           licensePlate: t.licensePlate,
+          taskId: t.id,
           batch: batch,
+          serial,
           directive: t.directive
         }));
-        createWorkOrder(state, "PO", po.id, "WT-PO-PUT", linesData, po.warehouse || "WH-MAIN");
+        const work = createWorkOrder(state, "PO", po.id, "WT-PO-PUT", linesData, warehouse);
+        work.putawayDecision = decision;
       }
 
-      addLog(state, `Réception de ${actualQty}x ${line.sku} (Plaque LP: ${lp}) sur RECEPTION (PO: ${po.id}).`);
+      addLog(state, `Réception de ${actualQty}x ${line.sku} (Plaque LP: ${lp}) sur ${dock.code} (PO: ${po.id}).`);
 
       return { state, error: null };
     }
@@ -678,7 +794,10 @@
         return { state, error: `Capacité dépassée pour ${dest} : espace libre restant ${physFree}, requis ${task.qty}.` };
       }
 
-      // Check stock at RECEPTION
+      const linked = findLinkedWork(state, task);
+      if (linked) return completeLinkedTask(state, task, linked, dest);
+
+      // Support older tasks created without a Work record.
       const recStock = state.stock.find(s => s.location === "RECEPTION" && s.sku === task.sku && (!task.licensePlate || s.licensePlate === task.licensePlate));
       if (!recStock || recStock.qty < task.qty) {
         return { state, error: `Stock insuffisant sur le quai RECEPTION pour ${task.sku}.` };
@@ -730,8 +849,10 @@
       if (!so) return { state, error: "Commande client introuvable." };
       if (so.status !== "open") return { state, error: "Cette commande a déjà été lancée." };
 
-      so.shortages = {};
       const wh = so.warehouse || "WH-MAIN";
+      const dock = state.locations.find(location => location.warehouse === wh && location.type === "EXPED");
+      if (!dock) return { error: "Quai d’expédition introuvable." };
+      so.shortages = {};
       const pickDirective = findLocationDirective(state, "SO", "Pick", wh) || {
         sequence: 10,
         description: "Directive 10, ligne 1 : zone STORAGE, FEFO"
@@ -746,7 +867,7 @@
           if (loc.isDock || loc.warehouse !== wh) continue;
           
           const availableRows = state.stock.filter(s => 
-            s.location === loc.code && 
+            s.warehouse === wh && s.location === loc.code &&
             s.sku === line.sku && 
             s.status === "Disponible" && 
             (s.qty - (s.reservedQty || 0)) > 0
@@ -783,7 +904,7 @@
             licensePlate: cand.row.licensePlate,
             batch: cand.row.batch,
             from: cand.code,
-            to: "EXPEDITION",
+            to: dock.code,
             ref: so.id,
             directive: pickDirective.description || "Directive 10, ligne 1 : zone STORAGE, FEFO",
             done: false
@@ -803,8 +924,9 @@
           sku: t.sku,
           qty: t.qty,
           from: t.from,
-          to: "EXPEDITION",
+          to: dock.code,
           licensePlate: t.licensePlate,
+          taskId: t.id,
           batch: t.batch,
           directive: t.directive
         }));
@@ -861,6 +983,9 @@
       const wave = (state.waves || []).find(w => w.id === waveId);
       if (!wave) return { error: "Vague introuvable." };
       if (wave.status === "Executed") return { error: "Impossible d'ajouter à une vague déjà exécutée." };
+      if (shp.status !== "Open" || shp.warehouse !== wave.warehouse || (shp.waveId && shp.waveId !== wave.id)) {
+        return { error: "Cette expédition n’est pas disponible pour cette vague." };
+      }
 
       if (!wave.shipmentIds.includes(shipmentId)) {
         wave.shipmentIds.push(shipmentId);
@@ -891,6 +1016,9 @@
     function confirmPick(state, taskId) {
       const task = state.tasks.find(t => t.id === taskId);
       if (!task || task.done) return { state, error: "Tâche de prélèvement introuvable ou déjà terminée." };
+
+      const linked = findLinkedWork(state, task);
+      if (linked) return completeLinkedTask(state, task, linked, task.to);
 
       const fromStock = state.stock.find(s => s.location === task.from && s.sku === task.sku && (!task.licensePlate || s.licensePlate === task.licensePlate));
       if (!fromStock || fromStock.qty < task.qty) {
@@ -943,11 +1071,26 @@
       if (!so) return { state, error: "Commande client introuvable." };
       if (so.status !== "picked") return { state, error: "La commande doit être entièrement prélevée avant expédition." };
 
-      // Calculate total picked items for this SO
-      const pickedTasks = state.tasks.filter(t => t.ref === so.id && t.type === "pick" && t.done);
-      for (const t of pickedTasks) {
-        adjustStock(state, t.sku, "EXPEDITION", -t.qty);
+      const pickedTasks = state.tasks.filter(task => task.ref === so.id && task.type === "pick" && task.done);
+      const deduction = new Map();
+      for (const task of pickedTasks) {
+        let remaining = task.qty;
+        const matching = state.stock.filter(row => row.warehouse === (so.warehouse || "WH-MAIN") &&
+          row.location === task.to && row.sku === task.sku && row.licensePlate === task.licensePlate &&
+          (row.outboundOrder === so.id || !row.outboundOrder));
+        matching.sort((a, b) => Number(b.outboundOrder === so.id) - Number(a.outboundOrder === so.id));
+        for (const row of matching) {
+          const take = Math.min(remaining, row.qty - (deduction.get(row) || 0));
+          deduction.set(row, (deduction.get(row) || 0) + take);
+          remaining -= take;
+        }
+        if (remaining > 0) return { error: `Stock manquant sur le quai pour ${task.licensePlate} (${task.sku}).` };
       }
+      for (const [row, quantity] of deduction) {
+        row.qty -= quantity;
+        row.reservedQty = Math.max(0, (row.reservedQty || 0) - quantity);
+      }
+      state.stock = state.stock.filter(row => row.qty > 0);
 
       so.status = "shipped";
 
@@ -966,28 +1109,31 @@
         }
       }
 
-      addLog(state, `Commande ${so.id} expédiée avec succès vers le client ${so.customer} (Bon de livraison généré).`);
+      addLog(state, `Commande ${so.id} expédiée avec succès vers le client ${so.customer}.`);
       return { state, error: null };
     }
 
     // Bonus: Inventory Adjustment (Cycle Counting)
     function adjustInventory(state, locationCode, sku, physicalCount) {
       const count = Number(physicalCount);
-      if (isNaN(count) || count < 0) {
+      if (!Number.isFinite(count) || count < 0 || !state.items.some(item => item.sku === sku)) {
         return { state, error: "Veuillez saisir un comptage valide (supérieur ou égal à 0)." };
       }
 
       const loc = state.locations.find(l => l.code === locationCode);
       if (!loc) return { state, error: "Emplacement introuvable." };
 
-      const current = state.stock
-        .filter(s => s.location === locationCode && s.sku === sku)
-        .reduce((sum, s) => sum + s.qty, 0);
+      const rows = state.stock.filter(row => row.warehouse === loc.warehouse && row.location === locationCode && row.sku === sku);
+      const current = rows.reduce((sum, row) => sum + row.qty, 0);
+      const reserved = rows.reduce((sum, row) => sum + (row.reservedQty || 0), 0);
 
       const diff = count - current;
+      if (diff && state.entity==="FR02" && state.items.some(i=>i.sku===sku && i.tracking!=="none"))
+        return {error:"Tracked items require a batch or serial number. Aggregate adjustment unavailable."};
       if (diff === 0) {
         return { state, error: "Aucun écart constaté (le stock correspond exactement au comptage)." };
       }
+      if (count < reserved) return { error: `Le comptage ne peut pas retirer les ${reserved} unités déjà réservées.` };
 
       // Check capacity if adding stock
       if (diff > 0 && !loc.isDock) {
@@ -997,12 +1143,22 @@
         }
       }
 
-      adjustStock(state, sku, locationCode, diff);
+      if (diff > 0) {
+        adjustStock(state, sku, locationCode, diff);
+      } else {
+        let remaining = -diff;
+        for (const row of rows) {
+          const deduction = Math.min(remaining, row.qty - (row.reservedQty || 0));
+          row.qty -= deduction;
+          remaining -= deduction;
+        }
+        state.stock = state.stock.filter(row => row.qty > 0);
+      }
       state.inventoryAdjusted = true;
       const sign = diff > 0 ? `+${diff}` : `${diff}`;
       addLog(state, `Ajustement d'inventaire sur ${locationCode} : ${sku} corrigé de ${current} à ${count} (Écart: ${sign}).`);
 
-      return { state, error: null };
+      return { state, error: null, diff };
     }
 
 
@@ -1188,7 +1344,7 @@
     ],
     "missionText": "Consultez l'en-tête de l'application : observez l'entité FR01, le site Ivry, et basculez l'entrepôt actif vers WH-MAIN ou WH-RETAIL.",
     "targetTab": "stock",
-    "checkCompleted": (state, training, ui) => ui.activeTab === "stock" || !!training.visitedStockTab,
+    "checkCompleted": (state, training, ui) => ui.activeTab === "stock" || !!training.visitedStockTab || !!training.switchedWarehouse,
     "question": "Dans D365, quelle est la hiérarchie correcte du plus global au plus précis ?",
     "options": [
       "Emplacement → Entrepôt → Plaque LP → Site → Entité juridique",
@@ -1296,7 +1452,7 @@
       "Fixer le prix de vente unitaire du produit"
     ],
     "correctIndex": 1,
-    "explanation": "La plaque LP sert d'identifiant conteneur : scanner ou déplacer la LP déplace instantanément tous les articles et lots qui y sont associés."
+    "explanation": "La plaque LP identifie le contenant et relie sa référence aux articles et lots enregistrés. Le scan identifie la plaque. La validation du travail enregistre le déplacement des quantités concernées."
   },
   {
     "id": 4,
@@ -1340,7 +1496,7 @@
     "missionText": "Ouvrez l'onglet « Travaux (Work) », observez les travaux ouverts et validez une étape Prendre (Pick) puis Déposer (Put).",
     "targetTab": "travaux",
     "checkCompleted": (state) => {
-      return (state.works || []).some(w => w.status === "Closed" || w.lines.some(l => l.status === "Closed"));
+      return (state.works || []).some(w => w.lines.some(line => line.workType === "Put" && line.status === "Closed"));
     },
     "question": "Quelle règle fondamentale régit les paires de lignes de travail dans D365 WMS ?",
     "options": [
@@ -1393,9 +1549,9 @@
     "missionText": "Rendez-vous dans « Configuration WMS », examinez les Directives d'emplacement et modifiez la priorité avec les boutons Haut/Bas.",
     "targetTab": "config",
     "checkCompleted": (state) => {
-      return (state.locationDirectives || []).length > 0;
+      return !!state.directivePriorityChanged;
     },
-    "question": "Si la directive 10 vise la zone BULK et la directive 20 la zone PICK, quel emplacement le WMS proposera-t-il en premier ?",
+    "question": "Si les deux directives sont applicables et qu’une cellule BULK est compatible et disponible, quelle zone est évaluée en premier entre BULK (10) et PICK (20) ?",
     "options": [
       "La zone PICK car 20 est supérieur à 10",
       "La zone BULK car la directive de plus petite séquence (10) est évaluée en priorité",
@@ -1417,11 +1573,11 @@
         },
         {
           "title": "Le déclencheur d'exécution : Le traitement de vague (Wave Processing)",
-          "content": "Tant qu'une vague est au statut 'Created', aucun préparateur ne peut commencer. C'est l'action de <strong>Traitement de vague (Release & Process Wave)</strong> qui déclenche l'ensemble des mécanismes WMS automatisés :<br>• <strong>Allocation d'inventaire</strong> : Le système verrouille les quantités nécessaires en stock selon la règle FEFO (lots les plus anciens sortis d'abord).<br>• <strong>Détection des ruptures (Shortages)</strong> : Si le stock est insuffisant, D365 calcule immédiatement la rupture et bascule la commande en reliquat partiel.<br>• <strong>Génération automatique des travaux de prélèvement (Pick Work)</strong> : Des ordres de travail sous modèle <strong>WT-SO-PICK</strong> sont générés pour guider les caristes vers les alvéoles de stockage."
+          "content": "Le <strong>traitement de la vague</strong> exécute les actions prévues par son modèle. Dans Stockroom, il alloue le stock disponible, signale les quantités manquantes et crée les travaux <strong>WT-SO-PICK</strong> pour les quantités allouées. Pour le café suivi par lot, le tri FEFO donne la priorité aux dates d’expiration les plus proches parmi les quantités éligibles."
         },
         {
           "title": "Le dénouement : Confirmation d'expédition (Ship Confirm)",
-          "content": "Une fois tous les articles prélevés et déposés sur le quai d'expédition (<strong>EXPEDITION</strong>, zone ZG-OUTBOUND), la vague est achevée. Le responsable quai valide la <strong>Confirmation d'expédition (Ship Confirm)</strong> : le camion part, les articles sont définitivement déstockés du bilan physique de l'entrepôt et le bon de livraison officiel (<strong>Packing Slip</strong>) est émis."
+          "content": "Une fois les travaux terminés et les articles déposés au quai <strong>EXPEDITION</strong>, la commande est prête au départ. La <strong>confirmation d’expédition (Ship Confirm)</strong> enregistre le départ. Dans D365, la validation du bon de livraison peut être lancée dans un traitement distinct en arrière-plan."
         }
       ]
     },
@@ -1465,7 +1621,7 @@
       "intro": "Dans un grand entrepôt de distribution, les allées de prélèvement au sol ou à hauteur d'homme (<strong>Zone PICK</strong>) permettent aux préparateurs d'attraper des cartons rapidement sans nacelle ni chariot élévateur. Mais ces cases de picking ont un volume restreint et se vident à toute vitesse lors des fortes cadences de commandes.",
       "sections": [
         {
-          "title": "Le risque mortel : Le blocage du picking en pleine vague",
+          "title": "Une rupture au picking pendant la préparation",
           "content": "Si un préparateur arrive devant une alvéole de picking vide pour préparer une commande prioritaire, toute la chaîne logistique s'arrête. Pour éviter ce goulot d'étranglement, Dynamics 365 intègre un moteur autonome de <strong>Réapprovisionnement (Replenishment)</strong> qui surveille en temps réel le niveau de chaque case de picking."
         },
         {
@@ -1492,10 +1648,10 @@
         "def": "La réserve accueille les palettes complètes ; le picking permet la prise unitaire."
       }
     ],
-    "missionText": "Observez dans l'onglet Travaux ou Configuration les modèles de travail prévus pour le réapprovisionnement (WT-REPLEN).",
-    "targetTab": "travaux",
+    "missionText": "Dans l’entrepôt 3D, générez un réapprovisionnement sous le seuil Min et exécutez le Pick puis le Put vers la zone de picking.",
+    "targetTab": "warehouse-3d",
     "checkCompleted": (state) => {
-      return (state.workTemplates || []).some(wt => wt.id === "WT-REPLEN");
+      return (state.works || []).some(work => work.orderType === "REPLEN" && work.status === "Closed");
     },
     "question": "Quel est l'objectif du réapprovisionnement d'emplacement (Replenishment) dans D365 ?",
     "options": [
@@ -1563,12 +1719,12 @@
       "intro": "Dans un entrepôt géré sous Microsoft Dynamics 365, les caristes et opérateurs de quai ne s'assoient jamais devant un ordinateur de bureau. Toutes les opérations physiques sont pilotées via l'<strong>Application mobile Warehouse Management</strong> sur des terminaux durcis (scanners RF Android/Zebra).",
       "sections": [
         {
-          "title": "L'ergonomie et le détrompage par scan obligatoire",
-          "content": "L'application mobile D365 est conçue pour éliminer 100% des erreurs humaines grâce à des mécanismes de détrompage stricts :<br><br>• <strong>Scan de l'emplacement</strong> : Le cariste ne peut pas valider un prélèvement ou une dépose en cliquant simplement sur 'OK'. Il doit obligatoirement scanner le code-barres de l'alvéole pour prouver qu'il est physiquement devant le bon rack.<br>• <strong>Scan de la plaque LP</strong> : Il scanne ensuite le code-barres de la palette. Si la plaque scannée ne correspond pas à celle allouée par le WMS, le terminal émet une alerte sonore bloquante et refuse l'opération.<br>• <strong>Validation étape par étape</strong> : Chaque validation met à jour en temps réel l'ERP via des services web légers, garantissant une visibilité instantanée pour les coordinateurs logistiques."
+          "title": "Le contrôle de l’emplacement et de la plaque LP",
+          "content": "Les confirmations demandées par le terminal mobile D365 dépendent du flux configuré. Stockroom simule deux contrôles à chaque étape : le code d’emplacement doit correspondre à la source du Pick ou à la destination du Put, et la plaque LP doit correspondre à celle du travail. Une valeur incorrecte laisse la ligne ouverte pour permettre une nouvelle saisie."
         },
         {
           "title": "La clôture de l'expédition (Ship Confirm) et le Bon de livraison",
-          "content": "Lorsque le dernier travail de prélèvement est terminé, la marchandise se trouve sur le quai d'expédition (<strong>EXPEDITION</strong>). Le chauffeur du camion se présente, le chargement est contrôlé et le chef d'équipe clique sur <strong>Confirmer expédition (Ship Confirm)</strong>.<br><br>Cette action irréversible déclenche automatiquement :<br>1. La clôture définitive de l'expédition (Shipment) et du chargement (Load).<br>2. La déduction comptable et physique du stock de l'entrepôt (déstockage définitif).<br>3. L'édition du <strong>Bon de livraison officiel (Packing Slip)</strong> remis au transporteur pour accompagner la marchandise jusqu'au client final."
+          "content": "Dans Stockroom, après le dernier Put sur le quai <strong>EXPEDITION</strong>, la commande est prête à être confirmée. <strong>Confirmer expédition (Ship Confirm)</strong> fait passer la commande au statut expédié et retire ses quantités du quai. Dans D365, le chargement passe à l’état <strong>Shipped</strong>. La validation du <strong>bon de livraison (Packing Slip)</strong> s’effectue dans un traitement séparé qui peut être automatisé."
         }
       ]
     },
@@ -1586,19 +1742,21 @@
         "def": "Document final confirmant la sortie légale et physique du stock."
       }
     ],
-    "missionText": "Vérifiez dans « Expédition » qu'une commande au statut 'picked' peut être finalisée via 'Confirmer expédition (Ship Confirm)'.",
-    "targetTab": "expedition",
+    "missionText": "Dans l’entrepôt 3D, scannez les codes de l’emplacement et de la plaque LP pour un Pick et son Put, puis confirmez l’expédition de la commande.",
+    "targetTab": "warehouse-3d",
     "checkCompleted": (state) => {
-      return state.salesOrders.some(s => s.status === "shipped");
+      return state.salesOrders.some(order => order.status === "shipped" && state.works.some(work =>
+        work.orderType === "SO" && work.ref === order.id && work.lines.some(put => put.workType === "Put" && put.scanned &&
+          work.lines.some(pick => pick.lineNum === put.lineNum - 1 && pick.scanned))));
     },
-    "question": "Quelle action finale déclenche la sortie comptable et la génération du bon de livraison (Packing Slip) ?",
+    "question": "Après la préparation, quelle action enregistre le départ du chargement et le fait passer au statut Shipped ?",
     "options": [
       "La création de la commande client",
       "La confirmation d'expédition (Ship Confirm)",
       "Le rangement de la marchandise en réserve"
     ],
     "correctIndex": 1,
-    "explanation": "La confirmation d'expédition valide le départ du camion et génère le document officiel de livraison déstockant définitivement les produits."
+    "explanation": "La confirmation d’expédition enregistre le départ. Stockroom retire les quantités du quai. Dans D365, le bon de livraison se valide séparément, éventuellement en arrière-plan."
   }
 ];
 
@@ -1607,6 +1765,7 @@
         activeLessonId: 1,
         completedMissions: {},
         answeredQuestions: {}, // lessonId -> { answered: true, selectedIndex: number, isCorrect: boolean }
+        teacherPages: {},
         visitedStockTab: false
       };
     }
@@ -1714,11 +1873,12 @@
             <button class="btn ${activeTheoryTab === 'glossary' ? 'btn-primary' : 'btn-secondary'} btn-sm" data-action="training-subtab" data-subtab="glossary" style="font-weight: 700; font-size: 12px; padding: 5px 10px;">
               ${getIcon("clipboard")} Dictionnaire (26)
             </button>
+            <a class="warehouse-course-link" href="${warehouseLessonHref(0)}" data-action="warehouse-3d-lesson" data-lesson-id="0">Ouvrir l’entrepôt 3D →</a>
           </div>
         </div>
 
         <!-- SUB-TAB 2: ARCHITECTURE & DATA MODEL -->
-        ${activeTheoryTab === 'architecture' ? `
+        ${activeTheoryTab === 'architecture' ? (stockroomLanguage === "ru" ? renderStockroomRussianArchitecture() : `
           <div style="display: flex; flex-direction: column; gap: 20px; margin-bottom: 24px;">
             <div class="card" style="background-color: var(--pastel-blue-subtle);">
               <div class="card-header">
@@ -1814,10 +1974,10 @@
               </div>
             </div>
           </div>
-        ` : ''}
+        `) : ''}
 
         <!-- SUB-TAB 3: WMS FLOWS SCHEMAS -->
-        ${activeTheoryTab === 'flows' ? `
+        ${activeTheoryTab === 'flows' ? (stockroomLanguage === "ru" ? renderStockroomRussianFlows() : `
           <div style="display: flex; flex-direction: column; gap: 24px; margin-bottom: 24px;">
             <!-- Flux Inbound -->
             <div class="card">
@@ -1889,7 +2049,7 @@
               </div>
             </div>
           </div>
-        ` : ''}
+        `) : ''}
 
         <!-- SUB-TAB 4: FULL GLOSSARY (COLLAPSIBLE / ACCORDION) -->
         ${activeTheoryTab === 'glossary' ? `
@@ -1911,7 +2071,7 @@
                   Voici le lexique technique exhaustif utilisé par les architectes de solutions, consultants et chefs d'exploitation Dynamics 365. Chaque concept est présenté avec sa terminologie officielle en français et son équivalent technique Microsoft en anglais :
                 </p>
                 <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 14px;">
-                  ${D365_FULL_GLOSSARY.map(g => `
+                  ${D365_FULL_GLOSSARY.map(localizeStockroomGlossary).map(g => `
                     <div style="background-color: var(--bg-surface); border: 2px solid var(--border-color); border-radius: var(--radius-sm); padding: 12px 16px; box-shadow: var(--shadow-sm);">
                       <div style="display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 6px; gap: 8px;">
                         <strong style="color: #0c4a6e; font-size: 15px;">${g.fr}</strong>
@@ -1934,7 +2094,7 @@
         <!-- SUB-TAB 1: LESSONS & PRACTICE -->
         ${activeTheoryTab === 'lessons' ? `
           <div class="lessons-list">
-            ${TRAINING_LESSONS.map((lesson, idx) => {
+            ${TRAINING_LESSONS.map(localizeStockroomLesson).map((lesson, idx) => {
               const isMissionDone = !!trainingState.completedMissions[lesson.id];
               const qState = trainingState.answeredQuestions[lesson.id];
               const isQuizDone = qState && qState.isCorrect;
@@ -1943,6 +2103,7 @@
 
               return `
                 <div class="lesson-card ${isLessonDone ? 'completed' : ''} ${isExpanded ? 'active' : ''}">
+                  <div class="lesson-card-heading">
                   <button class="lesson-toggle-btn" data-action="toggle-lesson" data-lesson-id="${lesson.id}" aria-expanded="${isExpanded}">
                     <div class="lesson-title-wrap">
                       <div class="lesson-num">${isLessonDone ? getIcon('check') : (idx + 1)}</div>
@@ -1958,14 +2119,20 @@
                       ${isLessonDone ? '<span class="badge badge-success">Validée</span>' : (isExpanded ? '<span class="badge badge-primary">En cours</span>' : '<span class="badge badge-neutral">Explorer</span>')}
                     </div>
                   </button>
+                    <a class="warehouse-course-link" href="${warehouseLessonHref(lesson.id)}" data-action="warehouse-3d-lesson" data-lesson-id="${lesson.id}" aria-label="Pratiquer en 3D · Leçon ${lesson.id}">Pratiquer en 3D →</a>
+                  </div>
 
-                  ${isExpanded ? `
+                  ${isExpanded ? (stockroomLanguage === "ru" ? renderStockroomTeacherLesson(lesson, trainingState) : `
                     <div class="lesson-content">
+                      ${lesson.goals ? `<section class="lesson-ru-goals" aria-label="Что разберём на уроке">
+                        <h3>Что разберём</h3>
+                        <ul>${lesson.goals.map(goal => `<li>${warehouseHTML(goal)}</li>`).join("")}</ul>
+                      </section>` : renderWarehouseTheory(lesson.id)}
                       <!-- Theoretical Foundations Section -->
                       <div class="concept-box">
                         <div style="display: flex; align-items: center; gap: 8px; margin-bottom: 12px; border-bottom: 1.5px solid var(--border-color); padding-bottom: 8px;">
                           <span class="badge badge-primary" style="font-size: 11px; font-weight: 800;">FONDEMENTS THÉORIQUES D365</span>
-                          <span style="font-weight: 700; font-size: 14px; text-transform: uppercase; color: var(--primary-text);">1. Comprendre le concept en profondeur</span>
+                          <span style="font-weight: 700; font-size: 14px; text-transform: uppercase; color: var(--primary-text);">${lesson.goals ? "1. Как это работает" : "1. Comprendre le concept en profondeur"}</span>
                         </div>
                         
                         <p style="font-size: 16px; line-height: 1.7; margin-bottom: 16px; font-weight: 500;">
@@ -1973,14 +2140,16 @@
                         </p>
 
                         ${typeof lesson.concept === 'object' && Array.isArray(lesson.concept.sections) ? lesson.concept.sections.map(sec => `
-                          <div style="background-color: var(--bg-surface-subtle); border-left: 4px solid var(--primary); padding: 14px 18px; margin-bottom: 14px; border-radius: 0 var(--radius-sm) var(--radius-sm) 0;">
+                          <div class="lesson-theory-section" style="background-color: var(--bg-surface-subtle); border-left: 4px solid var(--primary); padding: 14px 18px; margin-bottom: 14px; border-radius: 0 var(--radius-sm) var(--radius-sm) 0;">
                             <h4 style="font-size: 15px; font-weight: 800; color: #0c4a6e; margin-bottom: 8px;">${sec.title}</h4>
                             <div style="font-size: 15px; line-height: 1.7; color: var(--text-main);">
                               ${sec.content}
                             </div>
                           </div>
                         `).join('') : ''}
+                        ${lesson.references ? renderRussianLessonSources(lesson.references) : ""}
                       </div>
+                      ${lesson.goals ? renderWarehouseTheory(lesson.id) : ""}
 
                       <!-- Essential Glossary (Collapsible details) -->
                       <details class="lesson-glossary-details" style="background-color: var(--bg-surface-subtle); border: 1.5px solid var(--border-color); border-radius: var(--radius-sm); padding: 10px 14px;">
@@ -2011,10 +2180,15 @@
                             : `<span class="badge badge-warning">${getIcon('clock')} En attente d'action</span>`}
                         </div>
                         <p style="font-size: 15px; line-height: 1.6; margin: 10px 0 14px;">${lesson.missionText}</p>
-                        <div>
-                          <button class="btn btn-primary btn-sm" data-action="nav-tab" data-tab="${lesson.targetTab}">
+                        ${lesson.practiceSteps ? `<ol class="lesson-ru-steps">${lesson.practiceSteps.map(step => `<li>${warehouseHTML(step)}</li>`).join("")}</ol>
+                          <p class="lesson-ru-result"><strong>Что должно получиться</strong> ${warehouseHTML(lesson.practiceResult)}</p>` : ""}
+                        <div class="warehouse-inline">
+                          ${lesson.targetTab !== "warehouse-3d" ? `<button class="btn btn-primary btn-sm" data-action="nav-tab" data-tab="${lesson.targetTab}">
                             Aller sur l'écran « ${getTabLabel(lesson.targetTab)} » →
-                          </button>
+                          </button>` : ""}
+                          <a class="warehouse-course-link" href="${warehouseLessonHref(lesson.id)}" data-action="warehouse-3d-lesson" data-lesson-id="${lesson.id}">
+                            Pratiquer en 3D →
+                          </a>
                         </div>
                       </div>
 
@@ -2040,7 +2214,7 @@
                         ${qState ? `
                           <div class="quiz-feedback" style="background-color: ${qState.isCorrect ? 'var(--success-subtle)' : 'var(--danger-subtle)'}; color: ${qState.isCorrect ? 'var(--success-text)' : 'var(--danger-text)'}; padding: 14px 18px; margin-top: 14px;">
                             <strong style="font-size: 15px;">${qState.isCorrect ? 'Excellente réponse !' : 'Réponse incorrecte.'}</strong>
-                            <div style="margin-top: 6px; font-size: 14px; line-height: 1.6;">${lesson.explanation}</div>
+                            <div style="margin-top: 6px; font-size: 14px; line-height: 1.6;">${lesson.feedback?.[qState.selectedIndex] || lesson.explanation}</div>
                             ${!qState.isCorrect ? `
                               <div style="margin-top: 10px;">
                                 <button class="btn btn-secondary btn-sm" data-action="retry-quiz" data-lesson-id="${lesson.id}">Réessayer la question</button>
@@ -2050,7 +2224,7 @@
                         ` : ''}
                       </div>
                     </div>
-                  ` : ''}
+                  `) : ''}
                 </div>
               `;
             }).join('')}
@@ -2062,6 +2236,7 @@
         function getTabLabel(tabKey) {
       switch (tabKey) {
         case "formation": return "Formation";
+        case "warehouse-3d": return "Entrepôt 3D";
         case "dashboard": return "Tableau de bord";
         case "reception": return "Réception";
         case "expedition": return "Expédition";
@@ -2268,7 +2443,7 @@
                                 ${remaining}
                               </td>
                               <td style="text-align: right;">
-                                ${isClosed ? `
+                                ${!isClosed && state.entity==="FR02" && item.tracking!=="none" ? `<button class="btn btn-secondary btn-sm" data-action="tracked-order" data-id="${po.id}">ERP · ${item.tracking}</button>` : isClosed ? `
                                   <span class="badge badge-success">Soldé</span>
                                 ` : `
                                   <div style="display: inline-flex; align-items: center; gap: 6px;">
@@ -2920,7 +3095,8 @@
 
     // 5. Stock View (D365 On-hand by Dimensions: Warehouse x Location x License Plate x Batch x Status)
     function renderStockView(state, uiState) {
-      const activeWh = (uiState && uiState.stockFilterWarehouse) || "ALL";
+      const embedded = uiState?.activeTab === "erp";
+      const activeWh = embedded ? uiState.activeWarehouse : uiState?.stockFilterWarehouse || "ALL";
       const activeStatus = (uiState && uiState.stockFilterStatus) || "ALL";
 
       // Filter stock rows
@@ -2939,7 +3115,7 @@
 
       return `
         <!-- KPI Summary Cards -->
-        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; margin-bottom: 20px;">
+        <div class="stock-kpis" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; margin-bottom: 20px;">
           <div class="card" style="padding: 12px 16px; margin: 0; background-color: var(--pastel-yellow);">
             <div style="font-size: 11px; font-weight: 800; text-transform: uppercase; color: var(--text-muted);">${getIcon("box")} Stock Physique Total</div>
             <div class="num" style="font-size: 24px; font-weight: 900; color: #713f12;">${totalPhysical} <span style="font-size: 13px; font-weight: 700;">unités</span></div>
@@ -2979,14 +3155,14 @@
             <!-- Filter Controls -->
             <div style="background-color: var(--bg-surface-subtle); border: 2px solid var(--border-color); border-radius: var(--radius-sm); padding: 12px 14px; margin-bottom: 16px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;">
               <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 16px;">
-                <div style="display: flex; align-items: center; gap: 8px;">
+                ${embedded ? "" : `<div style="display: flex; align-items: center; gap: 8px;">
                   <label for="filter-stock-wh" style="font-weight: 700; font-size: 12px;">Entrepôt :</label>
                   <select id="filter-stock-wh" class="input-select" data-action="filter-stock-wh" style="font-size: 12px; padding: 4px 8px;">
                     <option value="ALL" ${activeWh === 'ALL' ? 'selected' : ''}>Tous les entrepôts</option>
-                    <option value="WH-MAIN" ${activeWh === 'WH-MAIN' ? 'selected' : ''}>WH-MAIN (Principal)</option>
-                    <option value="WH-RETAIL" ${activeWh === 'WH-RETAIL' ? 'selected' : ''}>WH-RETAIL (Magasin)</option>
+                    ${(state.warehouse ? [state.warehouse] : ["WH-MAIN","WH-RETAIL"]).map(code =>
+                      `<option value="${warehouseHTML(code)}" ${activeWh === code ? "selected" : ""}>${warehouseHTML(code)}</option>`).join("")}
                   </select>
-                </div>
+                </div>`}
                 <div style="display: flex; align-items: center; gap: 8px;">
                   <label for="filter-stock-status" style="font-weight: 700; font-size: 12px;">Statut d'inventaire :</label>
                   <select id="filter-stock-status" class="input-select" data-action="filter-stock-status" style="font-size: 12px; padding: 4px 8px;">
@@ -3174,6 +3350,8 @@
     // 7. Configuration View (D365 Setup: Location Directives, Profiles, Zones, Work Templates)
     function renderConfigView(state, uiState) {
       const activeTab = (uiState && uiState.configSubTab) || "directives";
+      const directives = (state.locationDirectives || []).filter(d => uiState?.activeTab !== "erp" ||
+        d.warehouse === "ALL" || d.warehouse === uiState.activeWarehouse);
 
       return `
         <div class="card">
@@ -3185,21 +3363,25 @@
               Configurez le paramétrage logistique de Dynamics 365 : les <strong>Directives d'emplacement (Location Directives)</strong> dictent où ranger ou prélever la marchandise, tandis que les <strong>Profils</strong> et <strong>Zones</strong> encadrent les capacités et contraintes physiques.
             </p>
 
-            <div style="display: flex; flex-wrap: gap; gap: 8px; margin-bottom: 20px; border-bottom: 2px solid var(--border-color); padding-bottom: 8px;">
+            <div style="display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 20px; border-bottom: 2px solid var(--border-color); padding-bottom: 8px;">
+              <button class="btn ${activeTab === "acceptance" ? "btn-primary" : "btn-secondary"} btn-sm" data-action="config-subtab" data-subtab="acceptance">Acceptance Tests</button>
+              ${state.entity === "FR02" ? `<button class="btn ${activeTab === "layout" ? "btn-primary" : "btn-secondary"} btn-sm" data-action="config-subtab" data-subtab="layout">${stockroomLanguage === "ru" ? "Схема хранения" : "Plan de stockage"}</button>` : ""}
               <button class="btn ${activeTab === 'directives' ? 'btn-primary' : 'btn-secondary'} btn-sm" data-action="config-subtab" data-subtab="directives">
-                Directives d'emplacement (${(state.locationDirectives || []).length})
+                Directives d'emplacement (${directives.length})
               </button>
               <button class="btn ${activeTab === 'templates' ? 'btn-primary' : 'btn-secondary'} btn-sm" data-action="config-subtab" data-subtab="templates">
                 Modèles de travail (${(state.workTemplates || []).length})
               </button>
               <button class="btn ${activeTab === 'profiles' ? 'btn-primary' : 'btn-secondary'} btn-sm" data-action="config-subtab" data-subtab="profiles">
-                Profils d'emplacement (${D365_SETUP.locationProfiles.length})
+                Profils d'emplacement (${companyProfiles(state).length})
               </button>
               <button class="btn ${activeTab === 'zones' ? 'btn-primary' : 'btn-secondary'} btn-sm" data-action="config-subtab" data-subtab="zones">
-                Zones & Groupes (${D365_SETUP.zones.length})
+                Zones & Groupes (${companyZones(state).length})
               </button>
             </div>
 
+            ${activeTab === "acceptance" ? renderAcceptance(state,uiState) : ""}
+            ${activeTab === "layout" && state.entity === "FR02" ? renderLayout(state) : ""}
             ${activeTab === 'directives' ? `
               <div>
                 <div style="margin-bottom: 12px;">
@@ -3210,7 +3392,7 @@
                 </div>
 
                 <div class="table-container">
-                  <table class="data-table">
+                  <table class="data-table directive-table">
                     <thead>
                       <tr>
                         <th style="width: 70px;">Séquence</th>
@@ -3225,7 +3407,11 @@
                       </tr>
                     </thead>
                     <tbody>
-                      ${(state.locationDirectives || []).sort((a, b) => a.sequence - b.sequence).map((d, dIdx, arr) => `
+                      ${!directives.length ? `<tr><td colspan="9">${stockroomLanguage === "ru" ? "Для этого склада нет явных директив. При размещении используется зона товара." : "Aucune directive explicite pour cet entrepôt. Le rangement utilise la zone de l’article."}</td></tr>` : ""}
+                      ${directives.sort((a, b) => a.sequence - b.sequence).map(d => {
+                        const group = getLocationDirectives(state, d.orderType, d.workType, d.warehouse);
+                        const index = group.indexOf(d);
+                        return `
                         <tr>
                           <td class="num" style="font-weight: 900; font-size: 13px; color: var(--primary);">${d.sequence}</td>
                           <td><strong>${d.id}</strong></td>
@@ -3241,7 +3427,7 @@
                                       style="padding: 2px 6px; font-size: 10px;"
                                       data-action="move-directive-up" 
                                       data-directive-id="${d.id}"
-                                      ${dIdx === 0 ? 'disabled' : ''}
+                                      ${index <= 0 ? 'disabled' : ''}
                                       title="Augmenter la priorité">
                                 ▲ Haut
                               </button>
@@ -3249,14 +3435,15 @@
                                       style="padding: 2px 6px; font-size: 10px;"
                                       data-action="move-directive-down" 
                                       data-directive-id="${d.id}"
-                                      ${dIdx === arr.length - 1 ? 'disabled' : ''}
+                                      ${index >= group.length - 1 ? 'disabled' : ''}
                                       title="Diminuer la priorité">
                                 ▼ Bas
                               </button>
                             </div>
                           </td>
                         </tr>
-                      `).join('')}
+                      `;
+                      }).join('')}
                     </tbody>
                   </table>
                 </div>
@@ -3309,7 +3496,7 @@
                       </tr>
                     </thead>
                     <tbody>
-                      ${D365_SETUP.locationProfiles.map(lp => `
+                      ${companyProfiles(state).map(lp => `
                         <tr>
                           <td><strong>${lp.id}</strong></td>
                           <td>${lp.name}</td>
@@ -3338,7 +3525,7 @@
                       </tr>
                     </thead>
                     <tbody>
-                      ${D365_SETUP.zones.map(z => `
+                      ${companyZones(state).map(z => `
                         <tr>
                           <td><strong>${z.id}</strong></td>
                           <td>${z.name}</td>
@@ -3400,10 +3587,25 @@
       // Render Active View
       const appContainer = document.getElementById("app");
       let viewHtml = renderAlertBanner(uiState);
+      const setupNeeded = entity === "FR02" && !warehouseState.warehouse;
+      const courseOnly = entity === "FR02" && ["formation","warehouse-3d"].includes(uiState.activeTab);
+      if (entity === "FR01") viewHtml += renderStockroomTeacherScreenHelp(uiState.activeTab);
+      if (setupNeeded) viewHtml += renderCompanySetup();
+      else if (courseOnly) {
+        viewHtml += `<section class="company-setup"><h2>FR01 · Maison Lumière</h2>
+          <p>${stockroomLanguage === "ru" ? "Уроки и 3D-упражнения используют демонстрационный склад FR01. Выберите FR01 в шапке для продолжения." : "Les leçons et exercices 3D utilisent le site de démonstration FR01. Sélectionnez FR01 dans l’en-tête pour continuer."}</p>
+          <button class="btn btn-primary" data-action="nav-tab" data-tab="erp">ERP · FR02</button></section>`;
+      } else
 
       switch (uiState.activeTab) {
+        case "erp":
+          viewHtml += renderERP(warehouseState, uiState);
+          break;
         case "formation":
           viewHtml += renderTrainingView(warehouseState, trainingState, uiState);
+          break;
+        case "warehouse-3d":
+          viewHtml += renderWarehouse3DView(warehouseState, uiState);
           break;
         case "dashboard":
           viewHtml += renderDashboardView(warehouseState);
@@ -3418,10 +3620,10 @@
           viewHtml += renderTravauxView(warehouseState, uiState);
           break;
         case "stock":
-          viewHtml += renderStockView(warehouseState, uiState);
+          viewHtml += `<div class="wms-panel">${renderStockView(warehouseState, uiState)}</div>`;
           break;
         case "config":
-          viewHtml += renderConfigView(warehouseState, uiState);
+          viewHtml += `<div class="wms-panel">${renderConfigView(warehouseState, uiState)}</div>`;
           break;
         case "inventaire":
           viewHtml += renderInventaireView(warehouseState, uiState);
@@ -3431,14 +3633,39 @@
       }
 
       if (appContainer) {
+        const sceneContainer = document.getElementById("warehouse-3d-scene");
         appContainer.innerHTML = viewHtml;
+        if (!(uiState.activeTab==="erp" && uiState.professional)) localizeStockroomView(appContainer);
+        if (uiState.activeTab === "warehouse-3d" && entity === "FR01") {
+          if (sceneContainer?.hasAttribute?.("data-erp-scene")) unmountWarehouse3DScene();
+          else if (sceneContainer) document.getElementById("warehouse-3d-scene").replaceWith(sceneContainer);
+          syncWarehouse3DScene(warehouseState, uiState, selectWarehouse3DLocation);
+        } else if (uiState.activeTab === "erp" && uiState.erpMap && document.getElementById("erp-map-panel")) {
+          const fresh = document.getElementById("warehouse-3d-scene");
+          const key = JSON.stringify(erpProcess(warehouseState,uiState).view.locations.map(l=>l.code));
+          if (sceneContainer?.dataset?.layoutKey === key) fresh.replaceWith(sceneContainer);
+          else {
+            unmountWarehouse3DScene();
+            fresh.dataset.layoutKey = key;
+          }
+          syncERPMap(warehouseState,uiState);
+        } else {
+          unmountWarehouse3DScene();
+        }
       }
 
       // Sync active warehouse select in header if present
       const whSelect = document.getElementById("select-active-warehouse");
+      document.getElementById("entity-select").value = entity;
+      if (entity === "FR02") {
+        document.getElementById("company-site").textContent = warehouseState.site || "—";
+        whSelect.replaceChildren(new Option(warehouseState.warehouse || "—",warehouseState.warehouse || ""));
+        whSelect.disabled = true;
+      }
       if (whSelect && whSelect.value !== uiState.activeWarehouse) {
         whSelect.value = uiState.activeWarehouse;
       }
+      localizeStockroomHeader();
 
       // Restore Focus & Scroll
       if (activeId) {
@@ -3457,15 +3684,23 @@
     /* ==========================================================================
        SECTION 5: EVENTS & STATE PERSISTENCE
        ========================================================================== */
-    const STORAGE_KEY_WAREHOUSE = "stockroom_warehouse_v1";
-    const STORAGE_KEY_TRAINING = "stockroom_training_v1";
+    const entity = new URL(window.location.href).searchParams.get("entity") === "FR02" ? "FR02" : "FR01";
+    const STORAGE_KEY_WAREHOUSE = companyKey("stockroom_warehouse_v1",entity);
+    const STORAGE_KEY_TRAINING = companyKey("stockroom_training_v1",entity);
     const STORAGE_KEY_TEXT_SCALE = "stockroom_text_scale_v1";
+    const WAREHOUSE_3D_HASH = "#entrepot-3d";
 
     let warehouseState = createFreshWarehouseState();
     let trainingState = createFreshTrainingState();
     let uiState = {
+      entity,
       activeTab: "formation",
+      professional: workspacePreference("professional",false)===true,
       activeWarehouse: "WH-MAIN",
+      warehouse3DLocation: null,
+      warehouseExercise: 0,
+      warehouseWorkId: null,
+      warehouseFeedback: null,
       workFilterType: "ALL",
       workFilterStatus: "ALL",
       stockFilterWarehouse: "ALL",
@@ -3473,7 +3708,7 @@
       banner: null, // { type: 'danger'|'success'|'info', message: '' }
       selectedCountLoc: "A-01-01",
       expedSubTab: "waves",
-      configSubTab: "directives",
+      configSubTab: entity === "FR02" ? "layout" : "directives",
       mobileMenuOpen: false
     };
 
@@ -3521,6 +3756,7 @@
         }
         if (label) {
           label.textContent = uiState.mobileMenuOpen ? "Fermer" : "Menu";
+          localizeStockroomView(label);
         }
       }
     }
@@ -3539,8 +3775,9 @@
     }
 
     function checkTrainingMissions() {
+      if (entity === "FR02") return;
       let changed = false;
-      if (uiState.activeTab === "stock") {
+      if (uiState.activeTab === "stock" || (uiState.activeTab === "erp" && uiState.erpModule === "stock")) {
         trainingState.visitedStockTab = true;
       }
       TRAINING_LESSONS.forEach(lesson => {
@@ -3564,12 +3801,384 @@
       uiState.banner = null;
     }
 
+    function selectWarehouse3DLocation(code) {
+      uiState.warehouse3DLocation = code;
+      renderApp();
+    }
+
+    function selectWarehouseExercise(exercise) {
+      uiState.warehouseExercise = exercise;
+      uiState.warehouseWorkId = null;
+      uiState.warehouse3DLocation = null;
+      uiState.warehousePutLocation = null;
+      uiState.warehouseFeedback = null;
+    }
+
+    function warehouseLessonHref(exercise) {
+      return WAREHOUSE_3D_HASH + (exercise ? `/${exercise}` : "");
+    }
+
+    function isWarehouseHash(hash) {
+      return hash === WAREHOUSE_3D_HASH || hash.startsWith(`${WAREHOUSE_3D_HASH}/`);
+    }
+
+    function saveAppHistory(push) {
+      const url = new URL(window.location.href);
+      if (uiState.activeTab === "warehouse-3d") url.hash = warehouseLessonHref(uiState.warehouseExercise);
+      else if (isWarehouseHash(url.hash)) url.hash = "";
+      const state = {
+        ...window.history.state,
+        stockroomTab: uiState.activeTab,
+        erpPage: uiState.activeTab==="erp" ? {erpModule:uiState.erpModule,erpRecord:uiState.erpRecord,configSubTab:uiState.configSubTab} : null,
+        stockroomExercise: uiState.activeTab === "warehouse-3d" ? uiState.warehouseExercise : 0
+      };
+      if (push) window.history.pushState(state, "", url);
+      else window.history.replaceState(state, "", url);
+    }
+
+    function readAppHistory() {
+      const saved = window.history.state;
+      const hash = window.location.hash;
+      if (isWarehouseHash(hash)) {
+        const exercise = hash === WAREHOUSE_3D_HASH ? saved?.stockroomExercise : Number(hash.slice(WAREHOUSE_3D_HASH.length + 1));
+        return { tab: "warehouse-3d", exercise: TRAINING_LESSONS.some(lesson => lesson.id === exercise) ? exercise : 0 };
+      }
+      const tab = saved?.stockroomTab;
+      return { tab: tab && tab !== "warehouse-3d" ? tab : "formation", exercise: 0 };
+    }
+
+    function openAppTab(tab, exercise) {
+      const changed = uiState.activeTab !== tab;
+      closeMobileMenu();
+      clearBanner();
+      uiState.activeTab = tab;
+      if (exercise !== undefined) selectWarehouseExercise(exercise);
+      saveAppHistory(changed);
+      checkTrainingMissions();
+      if (changed && tab === "warehouse-3d") window.scrollTo(0, 0);
+      renderApp();
+    }
+
+    function restoreAppHistory() {
+      const languageChanged = restoreStockroomLanguage();
+      const { tab, exercise } = readAppHistory();
+      if (tab==="erp" && window.history.state?.erpPage) {
+        Object.assign(uiState,window.history.state.erpPage,{activeTab:tab,erpEditing:false,setupQuery:"",setupSelection:null});
+        clearBanner();
+        renderApp();
+        return;
+      }
+      if (tab === uiState.activeTab && (tab !== "warehouse-3d" || exercise === uiState.warehouseExercise)) {
+        if (languageChanged) renderApp();
+        return;
+      }
+      closeMobileMenu();
+      clearBanner();
+      uiState.activeTab = tab;
+      if (tab === "warehouse-3d") selectWarehouseExercise(exercise);
+      checkTrainingMissions();
+      renderApp();
+    }
+
+    window.addEventListener("popstate", restoreAppHistory);
+    window.addEventListener("hashchange", restoreAppHistory);
+
+    document.addEventListener("submit", event => {
+      if (event.target.id === "terminal-scan") {
+        event.preventDefault();
+        const fields=Object.fromEntries(new FormData(event.target));
+        const result=scanTerminal(warehouseState,uiState.activeWarehouse,fields);
+        if (result.error) {
+          event.target.querySelector("[role=alert]").textContent=stockroomText(result.error);
+          return;
+        }
+        uiState.terminalOpen=fields.work;
+        uiState.terminalWorker=fields.worker;
+        erpLog(warehouseState,uiState,null,"Scan · "+fields.worker+" · #"+fields.line);
+        clearBanner();
+        checkTrainingMissions();
+        saveState();
+        renderApp();
+        return;
+      }
+      if (event.target.id === "inventory-dimensions") {
+        event.preventDefault();
+        const fields = Object.fromEntries(new FormData(event.target));
+        uiState.inventoryFields = Object.keys(inventoryFields).filter(k=>k==="sku" || fields[k]);
+        if (fields.persist && !workspaceSave("dimensions."+entity,uiState.inventoryFields)) showBanner("danger","Cannot save dimensions.");
+        renderApp();
+        return;
+      }
+      if (["inventory-filter","setup-search","setup-record"].includes(event.target.id)) {
+        event.preventDefault();
+        const fields = Object.fromEntries(new FormData(event.target));
+        clearBanner();
+        if (event.target.id === "inventory-filter") {
+          uiState.inventoryQuery = fields.query;
+          uiState.stockFilterStatus = fields.status;
+        } else if (event.target.id === "setup-search") {
+          uiState.setupQuery = fields.query;
+        } else if (createSetupRecord(warehouseState,setupPage(uiState),fields,uiState.activeWarehouse)) {
+          uiState.registerEdit = null;
+          uiState.setupSelection = null;
+          uiState.setupQuery = "";
+          saveState();
+        } else {
+          event.target.querySelector("[role=alert]").textContent = "Check ID, format and links. IDs must be unique. Existing locations must match the format.";
+          return;
+        }
+        renderApp();
+        return;
+      }
+      if (event.target.id === "new-item" || event.target.id === "new-order") {
+        event.preventDefault();
+        const form = event.target;
+        const values = Object.fromEntries(new FormData(form));
+        if (form.id === "new-item") {
+          const draft = new FormData(document.getElementById("new-order"));
+          const error = addLayoutEntry(warehouseState,"item",values);
+          if (error) {
+            form.querySelector("[role=alert]").textContent = error;
+            return;
+          }
+          saveState();
+          renderApp();
+          const orderForm = document.getElementById("new-order");
+          orderForm.closest("details").open = true;
+          for (const [key,value] of draft) orderForm.elements.namedItem(key).value = value;
+          orderForm.elements.namedItem("units-" + (warehouseState.items.length - 1)).focus();
+        } else {
+          const order = createCompanyOrder(warehouseState,values);
+          if (!order) {
+            form.querySelector("[role=alert]").textContent = labText("Vérifiez le fournisseur et saisissez au moins une quantité positive.","Проверьте название поставщика и укажите хотя бы одно положительное количество.");
+            return;
+          }
+          uiState.erpRecord = order.id;
+          uiState.erpModule = "purchaseOrders";
+          uiState.erpEditing = false;
+          clearBanner();
+          saveState();
+          renderApp();
+        }
+        return;
+      }
+      if (event.target.id === "incident-zone") {
+        event.preventDefault();
+        uiState.incidentZone = new FormData(event.target).get("zone");
+        renderApp();
+        return;
+      }
+      if (event.target.id === "acceptance") {
+        event.preventDefault();
+        const {sku,qty,expected} = Object.fromEntries(new FormData(event.target));
+        const warehouse = uiState.activeWarehouse;
+        const test = {sku,qty:Number(qty),expected,warehouse};
+        if (!Number.isSafeInteger(test.qty) || test.qty < 1 || test.qty > 1000000 ||
+            !warehouseState.items.some(i=>i.sku===sku) || !labExpectations(warehouseState,warehouse).has(expected)) return;
+        uiState.labInput = test;
+        clearBanner();
+        if (event.submitter?.value === "save") {
+          const list = warehouseState.acceptanceTests ||= [];
+          if (!list.some(x=>x.warehouse===warehouse && x.sku===sku && x.qty===test.qty && x.expected===expected)) {
+            list.push(test);
+            saveState();
+          }
+          showBanner("success",labText("Test enregistré.","Тест сохранён."));
+        }
+        renderApp();
+        return;
+      }
+      if (event.target.dataset?.layout) {
+        event.preventDefault();
+        const form = event.target;
+        const values = Object.fromEntries(new FormData(form));
+        const error = addLayoutEntry(warehouseState,form.dataset.layout,values);
+        if (error) {
+          form.querySelector("[role=alert]").textContent = error;
+          return;
+        }
+        saveState();
+        showBanner("success", (stockroomLanguage === "ru" ? "Добавлено · " : "Ajout · ") + warehouseHTML(values.code.trim().toUpperCase()));
+        renderApp();
+        return;
+      }
+      if (event.target.id === "company-setup") {
+        event.preventDefault();
+        if (entity !== "FR02" || warehouseState.warehouse) return;
+        const values = Object.fromEntries(new FormData(event.target));
+        for (const key of ["site","warehouse","location","sku"]) values[key] = values[key].trim().toUpperCase();
+        values.capacity = Number(values.capacity);
+        const configured = setupCompany(values);
+        if (!configured) {
+          event.target.parentElement.querySelector("[role=alert]").textContent =
+            stockroomLanguage === "ru" ? "Проверьте коды. ALL, RECEPTION, EXPEDITION и STAGE зарезервированы." :
+            "Vérifiez les codes. ALL, RECEPTION, EXPEDITION et STAGE sont réservés.";
+          return;
+        }
+        warehouseState = configured;
+        uiState.activeWarehouse = configured.warehouse;
+        uiState.selectedCountLoc = values.location;
+        uiState.erpModule = "purchaseOrders";
+        uiState.erpRecord = "PO-2101";
+        saveState();
+        openAppTab("erp");
+        return;
+      }
+      if (event.target.matches("#erp-edit, [data-erp-receive]")) {
+        event.preventDefault();
+        const form = event.target;
+        let error;
+        if (form.id === "erp-edit") {
+          const values = Array.from(new FormData(form).values(), Number);
+          if (!uiState.erpEditing || !updateERPQuantities(warehouseState, uiState, values)) {
+            error = stockroomLanguage === "ru" ? "Проверьте количество и статус заказа." : "Vérifiez les quantités et le statut.";
+          }
+        } else {
+          const line = Number(form.dataset.erpReceive);
+          const fields=Object.fromEntries(new FormData(form));
+          error = receive(warehouseState, uiState.erpRecord, line, fields.qty,fields).error;
+        }
+        const description = form.id === "erp-edit" ?
+          (stockroomLanguage === "ru" ? "Количество изменено" : "Quantités modifiées") :
+          (stockroomLanguage === "ru" ? "Принято" : "Réception") + " · " + form.querySelector("input").value + (form.querySelector("select")?.value==="box"?" BOX":"") + " · #" + (Number(form.dataset.erpReceive) + 1);
+        erpLog(warehouseState, uiState, error, description);
+        if (error) {
+          showBanner("danger", error);
+          saveState();
+          if (form.id!=="erp-edit") {
+            form.querySelector("[role=alert]").textContent=error;
+            return;
+          }
+        } else {
+          uiState.erpEditing = false;
+          clearBanner();
+          checkTrainingMissions();
+          saveState();
+        }
+        renderApp();
+        return;
+      }
+      const form = event.target.closest("[data-warehouse-command]");
+      if (!form) return;
+      event.preventDefault();
+      const fields = new FormData(form);
+      const value = name => String(fields.get(name) ?? "");
+      const state = warehouseState;
+      const warehouse = uiState.activeWarehouse;
+      const command = form.dataset.warehouseCommand;
+      let success = "Opération confirmée.";
+      let result;
+      let location;
+      let marker;
+      let route;
+      switch (command) {
+        case "receive": {
+          const [id, line] = value("line").split("/");
+          const orderLine = state.purchaseOrders.find(order => order.id === id)?.lines[Number(line)];
+          const before = orderLine?.received || 0;
+          result = receive(state, id, Number(line), Number(value("qty")));
+          location = state.locations.find(entry => entry.warehouse === warehouse && entry.type === "RECEP")?.code;
+          success = "Réception confirmée. Retrouvez la nouvelle LP sur le quai.";
+          if (!result.error) marker = { code: location, text: `+${orderLine.received - before} · ${orderLine.sku}`, tone: "done" };
+          break;
+        }
+        case "work":
+        case "scan": {
+          const id = value("workId");
+          const lineNum = Number(value("lineNum"));
+          const destination = value("destination");
+          result = command === "scan" ?
+            executeScannedWork(state, id, lineNum, value("locationCode"), value("licensePlate"), destination) :
+            executeWorkLine(state, id, lineNum, destination);
+          if (!result.error) {
+            uiState.warehouseWorkId = id;
+            const line = result.work.lines.find(entry => entry.lineNum === lineNum);
+            location = line.to;
+            marker = { code: location, text: `${line.workType.toUpperCase()} VALIDÉ`, tone: "done" };
+            route = { from: line.from, to: line.to };
+            uiState.warehousePutLocation = null;
+            success = `${line.workType} confirmé pour ${line.licensePlate} en ${line.to}.`;
+          } else if (command === "scan") {
+            const work = state.works.find(entry => entry.id === id);
+            const line = work?.lines.find(entry => entry.lineNum === lineNum);
+            marker = { code: line?.workType === "Pick" ? line.from : destination || line?.to, text: "SCAN REFUSÉ", tone: "error" };
+          }
+          break;
+        }
+        case "status":
+          result = changeInventoryStatus(state, value("licensePlate"), value("status"));
+          success = `Statut de ${value("licensePlate")} mis à jour.`;
+          if (!result.error) marker = { code: value("location"), text: value("status").toUpperCase(),
+            tone: value("status") === "Disponible" ? "done" : "error" };
+          break;
+        case "directive":
+          result = changeDirectivePriority(state, value("id"), Number(value("direction")));
+          success = "Priorité modifiée. Le plan affiche la nouvelle proposition.";
+          break;
+        case "wave":
+          result = processWave(state, value("waveId"));
+          success = "Vague traitée. Les prélèvements sont disponibles.";
+          break;
+        case "create-wave": {
+          const template = state.waveTemplates.find(entry => entry.warehouse === warehouse);
+          result = template ? createNewWave(state, template.id, warehouse) : { error: "Aucun modèle de vague pour cet entrepôt." };
+          success = `Vague ${result.id} créée.`;
+          break;
+        }
+        case "assign-wave":
+          result = addShipmentToWave(state, value("shipmentId"), value("waveId"));
+          success = "Expédition ajoutée à la vague.";
+          break;
+        case "release":
+          result = releaseOrder(state, value("orderId"));
+          success = "Commande lancée en préparation.";
+          break;
+        case "ship":
+          result = ship(state, value("orderId"));
+          location = state.locations.find(entry => entry.warehouse === warehouse && entry.type === "EXPED")?.code;
+          success = `Commande ${value("orderId")} expédiée.`;
+          if (!result.error) marker = { code: location, text: "CAMION EXPÉDIÉ", tone: "done" };
+          break;
+        case "replenish":
+          result = generateReplenishment(state, warehouse);
+          if (!result.error) uiState.warehouseWorkId = result.work.id;
+          success = "Travail de réapprovisionnement créé.";
+          break;
+        case "count":
+          result = adjustInventory(state, value("location"), value("sku"), Number(value("qty")));
+          success = `Comptage validé. Écart ${result.diff > 0 ? "+" : ""}${result.diff}.`;
+          if (!result.error) marker = { code: value("location"), text: `ÉCART ${result.diff > 0 ? "+" : ""}${result.diff}`, tone: "done" };
+          break;
+        default:
+          return;
+      }
+      uiState.warehouseFeedback = { message: result.error || success, error: !!result.error, command, marker, route };
+      if (!result.error) {
+        if (location) uiState.warehouse3DLocation = location;
+        checkTrainingMissions();
+        saveState();
+      }
+      renderApp();
+    });
+
     // Global Event Delegation
     document.addEventListener("click", function(e) {
       const target = e.target.closest("[data-action]");
       if (!target) return;
 
       const action = target.getAttribute("data-action");
+
+      if (action === "warehouse-3d-camera") {
+        moveWarehouse3DCamera(target.dataset.direction);
+        return;
+      }
+
+      if (action === "warehouse-3d-lesson") {
+        if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+        e.preventDefault();
+        openAppTab("warehouse-3d", Number(target.dataset.lessonId));
+        return;
+      }
 
       if (action === "dismiss-banner") {
         clearBanner();
@@ -3588,6 +4197,7 @@
         const btn = document.getElementById("btn-text-size-toggle");
         if (btn) {
           btn.innerHTML = (next === "large" ? `${getIcon("text-size")} <span class="hide-mobile">Grand</span>` : (next === "normal" ? `${getIcon("text-size")} <span class="hide-mobile">Compact</span>` : `${getIcon("text-size")} <span class="hide-mobile">Auto</span>`));
+          localizeStockroomView(btn);
         }
         return;
       }
@@ -3608,15 +4218,98 @@
         return;
       }
 
-      if (action === "nav-tab") {
-        closeMobileMenu();
-        const tab = target.getAttribute("data-tab");
-        if (tab) {
-          clearBanner();
-          uiState.activeTab = tab;
-          checkTrainingMissions();
-          renderApp();
+      if (action === "erp-map") {
+        const panel = document.getElementById("erp-map-panel");
+        uiState.erpMap = panel.hidden;
+        panel.hidden = !uiState.erpMap;
+        target.setAttribute("aria-expanded",String(uiState.erpMap));
+        if (uiState.erpMap) {
+          panel.querySelector(".erp-scene").dataset.layoutKey = JSON.stringify(erpProcess(warehouseState,uiState).view.locations.map(l=>l.code));
+          syncERPMap(warehouseState,uiState);
+        } else {
+          unmountWarehouse3DScene();
+          panel.querySelector(".erp-scene").replaceChildren();
         }
+        return;
+      }
+      if (action === "erp-dialog") {
+        document.getElementById(target.dataset.id).showModal();
+        return;
+      }
+      if (["erp-sort","erp-reset","erp-save-view","erp-delete-view"].includes(action)) {
+        erpViewAction(action, target, uiState);
+        return;
+      }
+      if (action === "erp-edit") {
+        uiState.erpEditing = true;
+        renderApp();
+        return;
+      }
+
+      if (action === "erp-mode") {
+        const pro = target.dataset.mode === "Professional";
+        if (pro === !!uiState.professional) return;
+        uiState.professional = pro;
+        uiState.erpMap = false;
+        if (!workspaceSave("professional",pro)) showBanner("danger","Cannot save mode.");
+        renderApp();
+        return;
+      }
+      if (action === "inventory-sort" || action === "inventory-reset") {
+        if (action === "inventory-sort") {
+          uiState.inventoryDesc = uiState.inventorySort===target.dataset.field && !uiState.inventoryDesc;
+          uiState.inventorySort = target.dataset.field;
+        } else {
+          uiState.inventoryQuery = "";
+          uiState.stockFilterStatus = "ALL";
+          uiState.inventorySort = "sku";
+          uiState.inventoryDesc = false;
+        }
+        renderApp();
+        return;
+      }
+      if (action === "register-edit") {
+        uiState.registerEdit = target.dataset.id;
+        renderApp();
+        return;
+      }
+      if (action === "setup-select" || action === "setup-page") {
+        uiState.registerEdit = null;
+        clearBanner();
+        uiState.setupSelection = target.dataset.row;
+        if (action === "setup-page") {
+          uiState.setupQuery = "";
+          uiState.configSubTab = target.dataset.page;
+          saveAppHistory(true);
+        }
+        renderApp();
+        return;
+      }
+      if (action === "erp-module") {
+        clearBanner();
+        uiState.erpEditing = false;
+        uiState.registerEdit = null;
+        uiState.erpModule = target.dataset.module;
+        uiState.erpRecord = target.dataset.record;
+        saveAppHistory(true);
+        if (uiState.erpModule === "stock") checkTrainingMissions();
+        renderApp();
+        return;
+      }
+
+      if (action === "erp-open") {
+        if (target.dataset.tab === "expedition") uiState.expedSubTab = "salesOrders";
+        if (target.dataset.tab === "travaux") {
+          uiState.workFilterType = "ALL";
+          uiState.workFilterStatus = "ALL";
+        }
+        openAppTab(target.dataset.tab);
+        return;
+      }
+
+      if (action === "nav-tab") {
+        const tab = target.getAttribute("data-tab");
+        if (tab) openAppTab(tab);
         return;
       }
 
@@ -3625,6 +4318,26 @@
         trainingState.activeLessonId = trainingState.activeLessonId === lessonId ? null : lessonId;
         saveState();
         renderApp();
+        return;
+      }
+
+      if (action === "teacher-page" || action === "teacher-return") {
+        const lessonId = Number(target.dataset.lessonId);
+        const parts = stockroomTeacherParts[lessonId];
+        if (!parts) return;
+        if (action === "teacher-page") {
+          const page = Number(target.dataset.page);
+          if (!Number.isInteger(page) || page < 0 || page >= parts.length + 2) return;
+          (trainingState.teacherPages ||= {})[lessonId] = page;
+        }
+        trainingState.activeLessonId = lessonId;
+        uiState.trainingTheoryTab = "lessons";
+        saveState();
+        if (uiState.activeTab === "formation") renderApp();
+        else openAppTab("formation");
+        const heading = document.getElementById(`teacher-heading-${lessonId}`);
+        heading?.focus({ preventScroll: true });
+        heading?.scrollIntoView({ block: "nearest" });
         return;
       }
 
@@ -3637,7 +4350,7 @@
       }
 
       if (action === "reset-training") {
-        if (confirm("Voulez-vous vraiment réinitialiser votre progression pédagogique ?")) {
+        if (confirm(stockroomText("Voulez-vous vraiment réinitialiser votre progression pédagogique ?"))) {
           trainingState = createFreshTrainingState();
           saveState();
           showBanner("info", "La formation a été réinitialisée. Bon apprentissage !");
@@ -3647,8 +4360,11 @@
       }
 
       if (action === "reset-demo") {
-        if (confirm("Réinitialiser les données de l'entrepôt ? Votre progression de formation sera conservée.")) {
-          warehouseState = createFreshWarehouseState();
+        if (confirm(stockroomText("Réinitialiser les données de l'entrepôt ? Votre progression de formation sera conservée."))) {
+          warehouseState = entity === "FR02" ? blankCompany() : createFreshWarehouseState();
+          uiState.erpRecord = null;
+          uiState.erpEditing = false;
+          uiState.activeWarehouse = entity === "FR02" ? "" : "WH-MAIN";
           saveState();
           showBanner("success", "Les données de démonstration de l'entrepôt ont été réinitialisées.");
           renderApp();
@@ -3656,6 +4372,13 @@
         return;
       }
 
+      if (action === "tracked-order") {
+        uiState.erpModule="purchaseOrders";
+        uiState.erpRecord=target.dataset.id;
+        uiState.erpEditing=false;
+        openAppTab("erp");
+        return;
+      }
       if (action === "receive-po-line") {
         const poId = target.getAttribute("data-po-id");
         const lineIdx = Number(target.getAttribute("data-line-idx"));
@@ -3694,6 +4417,8 @@
       if (action === "release-so") {
         const soId = target.getAttribute("data-so-id");
         const res = releaseOrder(warehouseState, soId);
+        erpLog(warehouseState, uiState, res.error, "Release to warehouse");
+        if (res.error && uiState.activeTab === "erp") saveState();
         if (res.error) {
           showBanner("danger", res.error);
         } else {
@@ -3740,7 +4465,7 @@
       }
 
       if (action === "create-new-wave") {
-        createNewWave(warehouseState);
+        createNewWave(warehouseState, "WVT-STANDARD", warehouseState.warehouse || "WH-MAIN");
         saveState();
         showBanner("success", "Nouvelle vague créée.");
         renderApp();
@@ -3824,6 +4549,7 @@
           showBanner("danger", res.error);
         } else {
           showBanner("info", `Plaque d'immatriculation ${lp} passée au statut "${nextStatus}".`);
+          checkTrainingMissions();
           saveState();
         }
         renderApp();
@@ -3834,6 +4560,8 @@
         const workId = target.getAttribute("data-work-id");
         const lineNum = Number(target.getAttribute("data-line-num"));
         const res = executeWorkLine(warehouseState, workId, lineNum);
+        erpLog(warehouseState, uiState, res.error, "Pick · #" + lineNum);
+        if (res.error && uiState.activeTab === "erp") saveState();
         if (res.error) {
           showBanner("danger", res.error);
         } else {
@@ -3851,6 +4579,8 @@
         const select = document.getElementById(`work-dest-${workId}-${lineNum}`);
         const chosenDest = select ? select.value : "";
         const res = executeWorkLine(warehouseState, workId, lineNum, chosenDest);
+        erpLog(warehouseState, uiState, res.error, "Put · #" + lineNum);
+        if (res.error && uiState.activeTab === "erp") saveState();
         if (res.error) {
           showBanner("danger", res.error);
         } else {
@@ -3874,6 +4604,17 @@
         return;
       }
 
+      if (action === "remove-acceptance") {
+        const i = Number(target.dataset.index);
+        if (warehouseState.acceptanceTests?.[i]?.warehouse === uiState.activeWarehouse &&
+            confirm(labText("Supprimer ce test ?","Удалить этот тест?"))) {
+          warehouseState.acceptanceTests.splice(i,1);
+          clearBanner();
+          saveState();
+          renderApp();
+        }
+        return;
+      }
       if (action === "config-subtab") {
         uiState.configSubTab = target.getAttribute("data-subtab");
         renderApp();
@@ -3882,21 +4623,13 @@
 
       if (action === "move-directive-up" || action === "move-directive-down") {
         const dirId = target.getAttribute("data-directive-id");
-        const dirs = warehouseState.locationDirectives || [];
-        dirs.sort((a, b) => a.sequence - b.sequence);
-        const idx = dirs.findIndex(d => d.id === dirId);
-        if (idx !== -1) {
-          const swapIdx = action === "move-directive-up" ? idx - 1 : idx + 1;
-          if (swapIdx >= 0 && swapIdx < dirs.length) {
-            const tempSeq = dirs[idx].sequence;
-            dirs[idx].sequence = dirs[swapIdx].sequence;
-            dirs[swapIdx].sequence = tempSeq;
-            dirs.sort((a, b) => a.sequence - b.sequence);
-            saveState();
-            showBanner("info", `Ordre de la directive ${dirId} modifié.`);
-            renderApp();
-          }
+        const result = changeDirectivePriority(warehouseState, dirId, action === "move-directive-up" ? -1 : 1);
+        if (!result.error) {
+          checkTrainingMissions();
+          saveState();
         }
+        showBanner(result.error ? "danger" : "info", result.error || `Ordre de la directive ${dirId} modifié.`);
+        renderApp();
         return;
       }
     });
@@ -3905,9 +4638,82 @@
       const target = e.target;
       const action = target.getAttribute("data-action");
 
+      if (uiState.activeTab === "erp" && target.id?.startsWith("work-dest-")) {
+        const route = erpProcess(warehouseState,uiState,target.value).view.route;
+        if (route) document.getElementById("erp-route").textContent = route.from+" → "+route.to;
+        if (uiState.erpMap) syncERPMap(warehouseState,uiState);
+        return;
+      }
+      if (target.name==="pack" && target.form?.hasAttribute("data-erp-receive")) {
+        const order=warehouseState.purchaseOrders.find(o=>o.id===uiState.erpRecord);
+        const line=order.lines[Number(target.form.dataset.erpReceive)];
+        const item=warehouseState.items.find(i=>i.sku===line.sku);
+        const qty=target.form.elements.namedItem("qty");
+        qty.max=Math.floor((line.ordered-line.received)/(target.value==="box"?item.packSize:1));
+        qty.value=qty.max;
+        return;
+      }
+      if (target.id === "erp-view") {
+        erpViewAction("erp-view", target, uiState);
+        return;
+      }
+      if (action === "app-language") {
+        changeStockroomLanguage(target.value);
+        renderApp();
+        return;
+      }
+
+      if (action === "switch-entity") {
+        if (target.value === entity) return;
+        if (uiState.erpEditing && !confirm(stockroomLanguage === "ru" ? "Отменить несохранённые изменения?" : "Abandonner les modifications en cours ?")) {
+          target.value = entity;
+          return;
+        }
+        const url = new URL(window.location.href);
+        url.searchParams.set("entity",target.value);
+        url.hash = "";
+        window.location.assign(url.href);
+        return;
+      }
+
       if (action === "switch-warehouse") {
+        if (uiState.activeWarehouse !== target.value) {
+          trainingState.switchedWarehouse = true;
+          checkTrainingMissions();
+          saveState();
+        }
+        uiState.erpRecord = null;
+        uiState.erpEditing = false;
+        uiState.registerEdit = null;
         uiState.activeWarehouse = target.value;
+        uiState.warehouse3DLocation = null;
+        uiState.warehouseWorkId = null;
+        uiState.warehousePutLocation = null;
+        uiState.warehouseFeedback = null;
         showBanner("info", `Entrepôt actif sélectionné : ${target.value}`);
+        renderApp();
+        return;
+      }
+
+      if (action === "warehouse-3d-location") {
+        selectWarehouse3DLocation(target.value);
+        return;
+      }
+
+      if (action === "warehouse-3d-exercise") {
+        selectWarehouseExercise(Number(target.value));
+        saveAppHistory(false);
+        renderApp();
+        return;
+      }
+
+      if (action === "warehouse-3d-work" || action === "warehouse-3d-directive-sku" || action === "warehouse-3d-destination") {
+        if (action === "warehouse-3d-work") {
+          uiState.warehouseWorkId = target.value;
+          uiState.warehousePutLocation = null;
+        } else if (action === "warehouse-3d-directive-sku") uiState.warehouseDirectiveSku = target.value;
+        else uiState.warehousePutLocation = target.value;
+        uiState.warehouseFeedback = null;
         renderApp();
         return;
       }
@@ -4286,6 +5092,7 @@
        SECTION 7: BOOT
        ========================================================================== */
     function boot() {
+      initStockroomLanguage();
       // 1. Text Scale restoration & theme cleanup
       try {
         localStorage.removeItem("stockroom_theme_v1");
@@ -4318,7 +5125,13 @@
         warehouseState = createFreshWarehouseState();
       }
 
+      if (entity === "FR02") {
+        if (warehouseState.entity !== entity) warehouseState = blankCompany();
+        uiState.activeWarehouse = warehouseState.warehouse || "";
+        uiState.selectedCountLoc = warehouseState.locations.find(l => !l.isDock)?.code || "";
+      }
       // 3. Training state restoration
+      restoreWarehouseCounters(warehouseState);
       try {
         const rawT = localStorage.getItem(STORAGE_KEY_TRAINING);
         if (rawT) {
@@ -4329,7 +5142,11 @@
         trainingState = createFreshTrainingState();
       }
 
-      // Check training mission completion against restored state
+      const { tab, exercise } = readAppHistory();
+      if (tab==="erp" && window.history.state?.erpPage) Object.assign(uiState,window.history.state.erpPage);
+      uiState.activeTab = entity === "FR02" && !window.history.state?.stockroomTab ? "erp" : tab;
+      uiState.warehouseExercise = exercise;
+      saveAppHistory(false);
       checkTrainingMissions();
 
       // Initial Render
